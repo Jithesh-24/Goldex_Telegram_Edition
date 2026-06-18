@@ -1,0 +1,11 @@
+data/journal.db
+data/state.json
+data/journal_export_*.csv
+data/smoke_journal.db
+data/news_calendar.json
+data/journal_*.txt
+data/logs/
+config.json
+.telegram_token
+__pycache__/
+*.pyc

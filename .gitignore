@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Bot secrets & runtime state (never commit)
+phase3_bot/config.json
+phase3_bot/.telegram_token
+phase3_bot/data/*.db
+phase3_bot/data/state.json
+phase3_bot/data/news_calendar.json
+phase3_bot/data/journal_export_*.csv
+phase3_bot/data/smoke_journal.db
+phase3_bot/data/journal_*.txt
+phase3_bot/data/logs/

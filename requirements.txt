@@ -1,0 +1,9 @@
+# GOLDEX — XAUUSD Telegram signal bot
+# Python 3.11+ (developed on 3.14). Telegram + economic-calendar use the stdlib
+# (urllib) only — no third-party HTTP/Telegram libraries.
+pandas>=2.0
+numpy>=1.24
+
+# Live MT5 market feed. Windows-only; required to RUN the bot live, not for
+# backtests/smoke tests (those use the bundled parquet dataset).
+MetaTrader5>=5.0.45 ; platform_system == "Windows"

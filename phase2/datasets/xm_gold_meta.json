@@ -1,0 +1,21 @@
+{
+  "symbol": "GOLD.i#",
+  "broker": "XM Global Limited",
+  "server": "XMGlobal-MT5 7",
+  "digits": 2,
+  "point": 0.01,
+  "live_spread_usd": 0.29,
+  "pulled_at": "2026-06-17T10:12:16.421127",
+  "coverage": {
+    "M5": {
+      "bars": 100261,
+      "start": "2025-01-15 19:15:00",
+      "end": "2026-06-17 07:40:00"
+    },
+    "M1": {
+      "bars": 100002,
+      "start": "2026-03-05 15:56:00",
+      "end": "2026-06-17 07:42:00"
+    }
+  }
+}
