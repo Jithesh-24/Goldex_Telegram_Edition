@@ -12,6 +12,7 @@ The bot NEVER places orders; it only throws precise signals you trade manually.
 """
 from __future__ import annotations
 import os
+import re
 import time
 import threading
 import datetime as dt
@@ -33,12 +34,12 @@ class GoldexApp:
         self.state = load_state()
         self.lock = threading.Lock()
         self.journal = Journal(self.cfg["journal"]["db_file"])
-        self.engine = MultiEngine(
-            symbol=self.cfg["mt5"]["symbol"],
-            setups=self.cfg["trading"].get("setups"),
-            min_confidence=self.cfg["trading"]["min_confidence"],
-            volume_session_gate=self.cfg["trading"].get("volume_session_gate", False),
-            stops=self.cfg.get("stops"))
+        self.tf_engines = self._build_tf_engines()   # ordered H4..M5 (highest edge first)
+        self.engine = next((e["engine"] for e in self.tf_engines
+                            if e["tf"] == "M5"), self.tf_engines[0]["engine"])
+        self._last_bar_seen: dict = {}   # last closed-bar time evaluated, per timeframe
+        self._tf_warned: dict = {}       # one-time "this TF's feed is unavailable" notices
+        self._h1_trend = 0               # cached H1 EMA trend (+1/-1) for confluence tags
         self.feed = MT5Feed(
             symbol=self.cfg["mt5"]["symbol"], timeframe=self.cfg["mt5"]["timeframe"],
             login=self.cfg["mt5"].get("login", 0),
@@ -81,6 +82,54 @@ class GoldexApp:
             return dt.date.fromisoformat(arg).isoformat()
         except ValueError:
             return today.isoformat()
+
+    def _build_tf_engines(self) -> list:
+        """One engine per ENABLED timeframe, each with its own validated strategy
+        set + stop mode (see bot/multitf_sweep.py). Ordered highest-edge-first
+        (H4..M5) so that when two timeframes fire on the same cycle, the bigger-edge
+        higher-timeframe signal wins the single position slot."""
+        specs = self.cfg.get("timeframes") or [{
+            "tf": "M5", "enabled": True, "stops_mode": "structure_atr",
+            "history_bars": self.cfg["mt5"]["history_bars"],
+            "setups": self.cfg["trading"].get("setups")}]
+        sym = self.cfg["mt5"]["symbol"]
+        minc = self.cfg["trading"]["min_confidence"]
+        vgate = self.cfg["trading"].get("volume_session_gate", False)
+        rank = {"M5": 1, "M15": 2, "M30": 3, "H1": 4, "H4": 5}
+        out = []
+        for spec in specs:
+            if not spec.get("enabled", True):
+                continue
+            mode = spec.get("stops_mode", "strategy")
+            stops = self.cfg.get("stops") if mode == "structure_atr" else {"mode": "strategy"}
+            eng = MultiEngine(symbol=sym, setups=spec.get("setups"), min_confidence=minc,
+                              volume_session_gate=vgate, stops=stops)
+            out.append({"tf": spec["tf"], "engine": eng,
+                        "history_bars": int(spec.get("history_bars", 500)),
+                        "manage": spec.get("manage", "fixed")})
+        out.sort(key=lambda e: rank.get(e["tf"], 0), reverse=True)
+        return out
+
+    @staticmethod
+    def _trend_of(df) -> int:
+        """Cheap EMA50-vs-EMA200 trend (+1 up / -1 down / 0 unknown) on a bar df."""
+        try:
+            e50 = df["close"].ewm(span=50, adjust=False).mean().iloc[-1]
+            e200 = df["close"].ewm(span=200, adjust=False).mean().iloc[-1]
+            return 1 if e50 > e200 else -1
+        except Exception:
+            return 0
+
+    def _tf_bars(self, tf: str, history: int):
+        """Closed bars for a timeframe, isolating feed errors so one timeframe can
+        never break the others or the M5 path. Returns None on any feed trouble."""
+        try:
+            return self.feed.bars_tf(tf, history)
+        except Exception as e:
+            if not self._tf_warned.get(tf):
+                self.rlog.write(f"[TF {tf}] feed unavailable ({e}); skipping it.")
+                self._tf_warned[tf] = True
+            return None
 
     # -- market loop -------------------------------------------------------- #
     def _arm(self):
@@ -132,6 +181,7 @@ class GoldexApp:
                 # --- normal cycle --------------------------------------------- #
                 self.news.maybe_daily_update()
                 self._evaluate_once()
+                self._maybe_daily_report()
             except Exception as e:
                 # a raised error usually means the feed dropped mid-call; flag the
                 # connection unhealthy so the next cycle reconnects.
@@ -139,101 +189,165 @@ class GoldexApp:
                 self.feed.connected = False
             time.sleep(period)
 
+    def _emit_signal(self, sig, tf, last_bar, bar_close, spread, today, plan,
+                     manage="fixed", htf_aligned=None):
+        """Journal, count and render ONE signal (tagged with its timeframe) using a
+        pre-computed lot plan. Must be called while holding self.lock. Returns
+        (signal_id, telegram_card)."""
+        lref = risk.ladder_reference(self.state.balance)
+        reasoning = [f"TIMEFRAME {tf} — trade this on your {tf} chart"] + list(sig.reasoning)
+        sid = self.journal.add_signal(
+            bar_time=last_bar, symbol=sig.symbol, direction=sig.direction.value,
+            entry=sig.entry, stop_loss=sig.stop_loss, take_profit=sig.take_profit,
+            sl_pips=plan.sl_pips, tp_pips=plan.tp_pips, reward_risk=sig.reward_risk,
+            confidence=sig.confidence, regime=sig.regime, lot=plan.lot,
+            dollar_risk=plan.dollar_risk, dollar_reward=plan.dollar_reward,
+            ladder_level=lref["level"], balance_at=self.state.balance,
+            reasoning=" | ".join(reasoning), setup=f"{tf}:{getattr(sig, 'setup', '')}")
+        self.state.trades_today += 1
+        self.state.last_signal_ts = dt.datetime.utcnow().isoformat(timespec="seconds")
+        self.state.last_signal_date = today
+        self._save()
+        card = formatter.signal_card(
+            signal_id=sid, signal=sig, lot_plan=plan, ladder_ref=lref,
+            balance=self.state.balance, trades_today=self.state.trades_today - 1,
+            max_trades=self.cfg["trading"]["max_trades_per_day"], spread_usd=spread,
+            bar_close=bar_close, timeframe=tf, manage=manage, htf_aligned=htf_aligned)
+        self.rlog.write(formatter.signal_console(
+            signal_id=sid, signal=sig, lot_plan=plan, spread_usd=spread,
+            bar_close=bar_close, timeframe=tf))
+        return sid, card
+
     def _evaluate_once(self, force_reply_chat: Optional[str] = None):
-        df = self.feed.bars(self.cfg["mt5"]["history_bars"])
+        """Scan every enabled timeframe (highest edge first). Push the first valid
+        signal; one position at a time across ALL timeframes. The M5 stream drives
+        the per-candle terminal feed."""
         spread = self.feed.live_spread_usd()
         self._last_spread = spread
-        last_bar = df.index[-1]                       # M5 bar OPEN (broker clock)
-        # bar CLOSE = open + one bar's width (decisions are timed to the bar, not
-        # the system clock).
-        bar_step = (df.index[-1] - df.index[-2]) if len(df) > 1 else dt.timedelta(minutes=5)
-        bar_close = last_bar + bar_step
-        today = self._today_str(last_bar)
+        m5 = self.feed.bars(self.cfg["mt5"]["history_bars"])
+        m5_step = (m5.index[-1] - m5.index[-2]) if len(m5) > 1 else dt.timedelta(minutes=5)
+        today = self._today_str(m5.index[-1])
 
-        def _log(reason, took=False, sid=None, sig=None):
+        def _decide_log(bar_close, reason, took=False, sid=None, sig=None, tf="M5"):
             self.journal.log_decision(
-                bar_time=bar_close, reason=reason, took=took, signal_id=sid,
-                spread=spread, regime=(sig.regime if sig else ""),
+                bar_time=bar_close, reason=(reason if tf == "M5" else f"[{tf}] {reason}"),
+                took=took, signal_id=sid, spread=spread,
+                regime=(sig.regime if sig else ""),
                 session=(getattr(sig, "session", "") if sig else ""))
-            # Terminal mirror: one line per CLOSED M5 bar (always print a taken
-            # signal). This is the live candle-by-candle feed you can watch in the
-            # console even when Telegram is unreachable. Telegram still gets the
-            # signal CARD only — not this per-candle stream.
-            if took or bar_close != self._last_console_bar:
-                self._last_console_bar = bar_close
+            # terminal candle feed: one line per closed M5 bar, plus every taken signal
+            if took or (tf == "M5" and bar_close != self._last_console_bar):
+                if tf == "M5":
+                    self._last_console_bar = bar_close
                 sess = (getattr(sig, "session", "") if sig else "") or "-"
                 reg = (sig.regime if sig else "") or "-"
                 sp = f"${spread:.2f}" if spread is not None else "n/a"
-                tag = "🟢 SIGNAL" if took else "·  no-trade"
-                self.rlog.write(f"[{str(bar_close)[:16]}] {sess:<6} {reg:<17} "
+                tag = f"🟢 {tf} SIGNAL" if took else "·  no-trade"
+                self.rlog.write(f"[{str(bar_close)[:16]}] {tf:<3} {sess:<6} {reg:<17} "
                                 f"spread {sp:<6} {tag}: {reason}")
 
+        card = None
         with self.lock:
             self.state.roll_day(today)
-            sig, reject = self.engine.evaluate_latest(df, spread_usd=spread)
+            holding = self.journal.last_pending()       # one position across ALL TFs
+            for spec in self.tf_engines:                # H4, H1, M15, M5
+                tf = spec["tf"]
+                df = m5 if tf == "M5" else self._tf_bars(tf, spec["history_bars"])
+                if df is None or len(df) < 2:
+                    continue
+                newbar = df.index[-1]
+                forced_m5 = bool(force_reply_chat) and tf == "M5"
+                if self._last_bar_seen.get(tf) == newbar and not forced_m5:
+                    continue                            # this closed bar already judged
+                self._last_bar_seen[tf] = newbar
+                step = (df.index[-1] - df.index[-2]) if len(df) > 1 else m5_step
+                bar_close = newbar + step
+                if tf == "H1":                       # cache HTF trend for confluence tags
+                    self._h1_trend = self._trend_of(df)
 
-            if sig is None:
-                _log(reject or "no_setup_triggered")
-                if force_reply_chat:
-                    self.tg.send_message(force_reply_chat,
-                        f"No signal on bar closing {str(bar_close)[:16]} — {reject}.")
-                self._save()
-                return
-
-            can, why = risk.can_trade(self.state, self.cfg,
-                                      news_filter=self.news, spread_usd=spread)
-            if not can:
-                _log(f"withheld: {why}", sig=sig)
-                if force_reply_chat:
-                    self.tg.send_message(force_reply_chat,
-                        f"Signal formed but withheld: {why}.")
-                self._save()
-                return
-
-            # ONE signal at a time — never push a new one while a trade is still
-            # open/unresolved. Reply /win|/loss|/be on the open one to free it.
-            open_sig = self.journal.last_pending()
-            if open_sig is not None:
-                _log(f"holding open #{open_sig['id']}", sig=sig)
-                if force_reply_chat:
-                    self.tg.send_message(force_reply_chat,
-                        f"Holding: signal #{open_sig['id']} is still open — "
-                        f"resolve it (/win {open_sig['id']} · /loss · /be) first.")
-                self._save()
-                return
-
-            plan = risk.plan_lot(
-                entry=sig.entry, stop_loss=sig.stop_loss, take_profit=sig.take_profit,
-                reward_risk=sig.reward_risk, state=self.state, cfg=self.cfg,
-                contract_size=self.cfg["mt5"]["contract_size"])
-            lref = risk.ladder_reference(self.state.balance)
-
-            sid = self.journal.add_signal(
-                bar_time=last_bar, symbol=sig.symbol, direction=sig.direction.value,
-                entry=sig.entry, stop_loss=sig.stop_loss, take_profit=sig.take_profit,
-                sl_pips=plan.sl_pips, tp_pips=plan.tp_pips, reward_risk=sig.reward_risk,
-                confidence=sig.confidence, regime=sig.regime, lot=plan.lot,
-                dollar_risk=plan.dollar_risk, dollar_reward=plan.dollar_reward,
-                ladder_level=lref["level"], balance_at=self.state.balance,
-                reasoning=" | ".join(sig.reasoning), setup=getattr(sig, "setup", ""))
-            _log(f"signal #{sid} {sig.direction.value} {getattr(sig,'setup','')}",
-                 took=True, sid=sid, sig=sig)
-
-            self.state.trades_today += 1
-            self.state.last_signal_ts = dt.datetime.utcnow().isoformat(timespec="seconds")
-            self.state.last_signal_date = today
+                sig, reject = spec["engine"].evaluate_latest(df, spread_usd=spread)
+                if sig is None:
+                    if tf == "M5":
+                        _decide_log(bar_close, reject or "no_setup_triggered", tf="M5")
+                    if forced_m5:
+                        self.tg.send_message(force_reply_chat,
+                            f"No signal on bar closing {str(bar_close)[:16]} — {reject}.")
+                    continue
+                if holding is not None:
+                    _decide_log(bar_close, f"holding open #{holding['id']}", sig=sig, tf=tf)
+                    if forced_m5:
+                        self.tg.send_message(force_reply_chat,
+                            f"Holding #{holding['id']} — resolve it first (reply "
+                            f"'TP hit' / 'SL hit' / 'closed at &lt;price&gt;').")
+                    continue
+                can, why = risk.can_trade(self.state, self.cfg,
+                                          news_filter=self.news, spread_usd=spread)
+                if not can:
+                    _decide_log(bar_close, f"withheld: {why}", sig=sig, tf=tf)
+                    if forced_m5:
+                        self.tg.send_message(force_reply_chat, f"[{tf}] withheld: {why}.")
+                    continue
+                # Size the trade, then refuse it if even the MIN lot would over-risk
+                # the account (wide higher-TF stop on a small balance). Higher TFs
+                # auto-unlock only once the balance can size their stops safely.
+                plan = risk.plan_lot(
+                    entry=sig.entry, stop_loss=sig.stop_loss, take_profit=sig.take_profit,
+                    reward_risk=sig.reward_risk, state=self.state, cfg=self.cfg,
+                    contract_size=self.cfg["mt5"]["contract_size"])
+                max_rpt = self.cfg["risk"].get("max_risk_pct_per_trade") or 0
+                if (max_rpt and self.state.balance > 0
+                        and plan.dollar_risk > self.state.balance * max_rpt / 100.0):
+                    pct = plan.dollar_risk / self.state.balance * 100.0
+                    _decide_log(bar_close, f"withheld: stop too wide for balance "
+                                f"(min lot risks ${plan.dollar_risk:.2f} = {pct:.0f}% "
+                                f"> {max_rpt:.0f}% cap)", sig=sig, tf=tf)
+                    if forced_m5:
+                        self.tg.send_message(force_reply_chat,
+                            f"[{tf}] withheld: stop too wide — min lot would risk "
+                            f"{pct:.0f}% of balance (cap {max_rpt:.0f}%). This timeframe "
+                            f"needs a bigger account to trade safely.")
+                    continue
+                aligned = None                       # H1-trend confluence (A+ vs counter)
+                if self._h1_trend and tf in ("M5", "M15", "M30"):
+                    sd = 1 if sig.direction.value == "BUY" else -1
+                    aligned = (sd == self._h1_trend)
+                sid, card = self._emit_signal(sig, tf, newbar, bar_close, spread, today,
+                                              plan, spec.get("manage", "fixed"), aligned)
+                _decide_log(bar_close, f"signal #{sid} {sig.direction.value} "
+                            f"{getattr(sig, 'setup', '')}", took=True, sid=sid, sig=sig, tf=tf)
+                holding = {"id": sid}                   # now locked; no more emits this cycle
             self._save()
+        if card:
+            self.notify(card)
 
-            card = formatter.signal_card(
-                signal_id=sid, signal=sig, lot_plan=plan, ladder_ref=lref,
-                balance=self.state.balance, trades_today=self.state.trades_today - 1,
-                max_trades=self.cfg["trading"]["max_trades_per_day"], spread_usd=spread,
-                bar_close=bar_close)
-            # full signal block to the terminal + daily log (visible without Telegram)
-            self.rlog.write(formatter.signal_console(
-                signal_id=sid, signal=sig, lot_plan=plan, spread_usd=spread,
-                bar_close=bar_close))
-        self.notify(card)
+    def _maybe_daily_report(self):
+        """Once per UTC day, at/after the configured hour, push the day's journal
+        (trades + why-no-trade) to Telegram, with a reminder of any signal still
+        open. Cheap no-op on every other cycle."""
+        rep = self.cfg.get("daily_report", {})
+        if not rep.get("enabled", True):
+            return
+        now = dt.datetime.utcnow()
+        if now.hour < int(rep.get("utc_hour", 21)):
+            return
+        today = now.date().isoformat()
+        if self.state.last_report_date == today:
+            return
+        with self.lock:
+            self.state.last_report_date = today
+            self._save()
+            try:
+                text = self.journal.day_report_text(today)
+            except Exception as e:
+                text = f"(journal report unavailable: {e})"
+            pend = self.journal.last_pending()
+        msg = f"🌙 <b>End-of-day journal — {today}</b>\n<pre>{text[:3500]}</pre>"
+        if pend:
+            msg += (f"\n⏳ <b>Signal #{pend['id']} is still open.</b> It stays pending "
+                    f"(and blocks new signals) until you reply <code>TP hit</code> / "
+                    f"<code>SL hit</code> / <code>closed at &lt;price&gt;</code>.")
+        self.notify(msg)
+        self.rlog.write(f"[DAILY REPORT] sent for {today}"
+                        + (f"; #{pend['id']} still pending" if pend else ""))
 
     # -- telegram loop ------------------------------------------------------ #
     def telegram_loop(self):
@@ -281,8 +395,45 @@ class GoldexApp:
                 self.rlog.write(f"[TELEGRAM] loop error (retrying in 5s): {e}")
                 time.sleep(5)
 
+    def _normalize_message(self, text: str) -> str:
+        """Translate a plain-English reply into the equivalent command, so you
+        never have to type slash syntax. Examples:
+            'TP hit' / 'target hit' / 'won'        -> win
+            'SL hit' / 'stopped out' / 'lost'      -> loss
+            'break even' / 'BE'                    -> be
+            'closed at 4710' / 'out at 4710.5'     -> closed 4710
+            'skip' / 'no trade' / "didn't take"    -> skip
+        Anything that is already a command (with or without a leading '/'),
+        a /note, or unrelated text is returned unchanged."""
+        raw = text.strip()
+        if not raw or raw.startswith("/"):
+            return raw                       # explicit slash command — leave as-is
+        low = raw.lower()
+        head = low.split()[0]
+        # commands that keep their own argument parsing are passed through as-is
+        if head in ("status", "log", "csv", "journal", "logs", "balance", "risk",
+                    "pause", "resume", "check", "news", "note", "help", "start",
+                    "win", "loss", "be", "skip", "cancel", "closed", "close"):
+            return raw
+        # closed at a price:  "closed at 4710", "out at 4710.5", "exit 4710"
+        if re.search(r"\b(clos\w*|exit\w*|book\w*|fill\w*|sold|out\s+at|done\s+at)\b", low):
+            nums = re.findall(r"-?\d+(?:\.\d+)?", low)
+            return f"closed {nums[-1]}" if nums else "closed"
+        if re.search(r"\bbreak[\s-]?even\b|\bbe\s*hit\b|\bscratch\b", low):
+            return "be"
+        if re.search(r"\b(tp|take[\s-]?profit|target|won|winner|win|profit)\b", low):
+            return "win"
+        if re.search(r"\b(sl|stop[\s-]?loss|stop[\s-]?out|stopped|lost|loss|loser)\b", low):
+            return "loss"
+        if re.search(r"\b(skip\w*|cancel\w*|void|missed|miss|no[\s-]?trade|ignore)\b|didn'?t\s+take", low):
+            return "skip"
+        return raw
+
     def handle_command(self, text: str, chat_id: str):
+        text = self._normalize_message(text)
         parts = text.split()
+        if not parts:
+            return
         cmd = parts[0].lower().lstrip("/").split("@")[0]
         arg = parts[1] if len(parts) > 1 else ""
         rest = text.partition(" ")[2].strip()
@@ -441,7 +592,8 @@ class GoldexApp:
     def _record_closed(self, rest: str, chat_id: str):
         """Close a trade at the EXACT exit price you give and book the real P/L.
         Usage: /closed <price>   or   /closed <id> <price>"""
-        toks = rest.split()
+        # tolerate natural phrasing like "closed at 4710" / "@4710"
+        toks = [t for t in rest.replace("@", " ").split() if t.lower() != "at"]
         try:
             if len(toks) >= 2:
                 sid_arg, price = int(toks[0]), float(toks[1])
@@ -522,7 +674,7 @@ class GoldexApp:
     def run(self):
         if not self.cfg["telegram"]["bot_token"]:
             raise SystemExit("No Telegram bot token. Set TELEGRAM_BOT_TOKEN or "
-                             "edit phase3_bot/config.json.")
+                             "edit bot/config.json.")
         t = threading.Thread(target=self.market_loop, daemon=True)
         t.start()
         # The MARKET loop (MT5 feed + terminal candle stream) runs in its own

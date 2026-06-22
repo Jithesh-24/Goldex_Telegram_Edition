@@ -112,6 +112,17 @@ def can_trade(state: State, cfg: dict, now: Optional[dt.datetime] = None,
         dd_pct = (state.day_start_balance - state.balance) / state.day_start_balance * 100.0
         if dd_pct >= halt_pct:
             return False, f"daily drawdown halt ({dd_pct:.1f}% >= {halt_pct}%)"
+    # Hard CAPITAL FLOOR circuit-breaker: stop signalling entirely if the account
+    # has fallen to a floor (% of the starting balance). This is the anti-blow-up
+    # backstop — it forces a manual review (/balance to reset) instead of trading
+    # a damaged account further down. 0 = disabled.
+    floor_pct = rk.get("min_balance_floor_pct") or 0
+    if floor_pct > 0 and state.starting_balance > 0:
+        floor = state.starting_balance * floor_pct / 100.0
+        if state.balance <= floor:
+            return False, (f"CAPITAL FLOOR hit: ${state.balance:,.2f} <= "
+                           f"{floor_pct:.0f}% of start ${state.starting_balance:,.2f}. "
+                           f"Signals halted to prevent blow-up — review, then /balance to reset.")
     if derisk_factor(state.consecutive_losses, rk["derisk_after_losses"]) <= 0:
         return False, f"de-risk halt ({state.consecutive_losses} consecutive losses)"
     if state.last_signal_ts:

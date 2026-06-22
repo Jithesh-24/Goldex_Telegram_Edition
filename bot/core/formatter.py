@@ -8,19 +8,39 @@ def _emoji_dir(direction: str) -> str:
     return "🟢 BUY" if direction.upper() == "BUY" else "🔴 SELL"
 
 
+def manage_text(mode: str) -> str:
+    """Validated per-timeframe trade-management plan (bot/research_management.py)."""
+    if mode == "be_trail":
+        return ("📈 <b>Manage:</b> at <b>+1R</b> move SL to entry (breakeven), then "
+                "<b>trail SL ~1×ATR</b> behind price. No hard TP — let it run "
+                "(TP shown is a reference). [+gain validated on this TF]")
+    if mode == "be":
+        return ("📈 <b>Manage:</b> at <b>+1R</b> move SL to entry (breakeven), then "
+                "let it reach the TP shown.")
+    return "📈 <b>Manage:</b> fixed SL &amp; TP as shown (best for this timeframe)."
+
+
 def signal_card(*, signal_id: int, signal, lot_plan, ladder_ref: dict,
                 balance: float, trades_today: int, max_trades: int,
-                spread_usd: Optional[float], bar_close=None) -> str:
+                spread_usd: Optional[float], bar_close=None, timeframe: str = "M5",
+                manage: str = "fixed", htf_aligned=None) -> str:
     d = signal.direction.value if hasattr(signal.direction, "value") else str(signal.direction)
     sp = f"${spread_usd:.2f}" if spread_usd is not None else "n/a"
     setup = getattr(signal, "setup", "") or ""
     reasons = "\n".join(f"  • {html.escape(r)}" for r in signal.reasoning[:6])
-    close_line = (f"M5 bar closed <code>{str(bar_close)[:16]}</code> (broker clock)\n"
+    close_line = (f"{timeframe} bar closed <code>{str(bar_close)[:16]}</code> (broker clock)\n"
                   if bar_close is not None else "")
+    if htf_aligned is True:
+        conf_line = "✅ <b>A+ — aligned with the H1 trend</b> (the higher-edge case)\n"
+    elif htf_aligned is False:
+        conf_line = "⚠️ <b>counter to the H1 trend — use smaller size</b>\n"
+    else:
+        conf_line = ""
     return (
-        f"<b>⚡ GOLDEX SIGNAL #{signal_id}</b>  ({_emoji_dir(d)})\n"
+        f"<b>⚡ GOLDEX SIGNAL #{signal_id}</b>  ({_emoji_dir(d)})  ·  <b>[{timeframe}]</b>\n"
         f"<b>{html.escape(signal.symbol)}</b> · <i>{html.escape(setup.replace('_', ' '))}</i>\n"
-        f"{close_line}"
+        f"👉 <b>Trade this on your {timeframe} chart</b>\n"
+        f"{conf_line}{close_line}"
         f"conf <b>{signal.confidence}</b>/100 · {html.escape(signal.regime)} regime\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"<b>Entry</b>   <code>{signal.entry:.2f}</code>\n"
@@ -35,13 +55,14 @@ def signal_card(*, signal_id: int, signal, lot_plan, ladder_ref: dict,
         f"Spread {sp} · trade {trades_today + 1}/{max_trades} today\n"
         f"<b>Why:</b>\n{reasons}\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"Reply <code>/win {signal_id}</code> · <code>/loss {signal_id}</code> · "
-        f"<code>/be {signal_id}</code> when closed."
+        f"{manage_text(manage)}\n"
+        f"<b>When done, just reply:</b> <code>TP hit</code> · <code>SL hit</code> · "
+        f"<code>break even</code> · or <code>closed at &lt;price&gt;</code>"
     )
 
 
 def signal_console(*, signal_id: int, signal, lot_plan, spread_usd=None,
-                   bar_close=None) -> str:
+                   bar_close=None, timeframe: str = "M5") -> str:
     """Plain-text (no HTML) full signal block for the terminal + daily log file,
     so the complete entry/SL/TP/lot/why is visible without Telegram."""
     d = signal.direction.value if hasattr(signal.direction, "value") else str(signal.direction)
@@ -52,7 +73,7 @@ def signal_console(*, signal_id: int, signal, lot_plan, spread_usd=None,
     reasons = "; ".join(signal.reasoning[:6])
     # ASCII-only so it renders on ANY Windows console codepage (no box-drawing).
     return "\n".join([
-        f"     +- SIGNAL #{signal_id}  {d} {setup.replace('_',' ')}{bc}",
+        f"     +- SIGNAL #{signal_id}  [{timeframe}]  {d} {setup.replace('_',' ')}{bc}",
         f"     |  ENTRY {signal.entry:.2f}   SL {signal.stop_loss:.2f} "
         f"({lot_plan.sl_pips:.0f}p)   TP {signal.take_profit:.2f} "
         f"({lot_plan.tp_pips:.0f}p)   RR 1:{signal.reward_risk:.1f}",
@@ -61,7 +82,7 @@ def signal_console(*, signal_id: int, signal, lot_plan, spread_usd=None,
         f"     |  conf {signal.confidence}/100   {sess}/{signal.regime}   "
         f"spread {sp}   ({lot_plan.note})",
         f"     |  why: {reasons}",
-        f"     +- when closed reply:  /win {signal_id}  |  /loss {signal_id}  |  /be {signal_id}",
+        f"     +- when done reply:  TP hit  |  SL hit  |  break even  |  closed at <price>",
     ])
 
 
@@ -103,17 +124,20 @@ def log_card(rows) -> str:
 
 HELP = (
     "<b>🤖 GOLDEX — XAUUSD signal bot</b>\n"
-    "Validated edge: Asian-range breakout at the London open. Quality over "
-    "quantity (≤6/day). You trade manually from each card.\n\n"
-    "<b>Commands</b>\n"
+    "Watches <b>M5 + M15 + H1 + H4</b> for validated setups — each signal card "
+    "tells you which timeframe to trade. You trade manually from each card.\n\n"
+    "<b>Reply in plain English — no slashes needed</b>\n"
+    "• <code>TP hit</code> / <code>target hit</code> / <code>won</code> — winner\n"
+    "• <code>SL hit</code> / <code>stopped out</code> / <code>lost</code> — loser\n"
+    "• <code>break even</code> / <code>BE</code> — scratch\n"
+    "• <code>closed at 4710</code> — your exact exit price (books real P/L)\n"
+    "• <code>skip</code> / <code>no trade</code> — you didn't take it (frees the engine)\n"
+    "• <code>note &lt;text&gt;</code> — add a note to the last signal\n\n"
+    "<b>Other commands</b>\n"
     "/status — balance, ladder, today, armed/holding\n"
     "/log — last 10 signals\n"
     "/csv — download full journal as CSV\n"
     "/journal [date] — neat day report (trades + why-no-trade) as a text file\n"
-    "/win &lt;id&gt; · /loss &lt;id&gt; · /be &lt;id&gt; — record an outcome\n"
-    "/closed &lt;price&gt; — close at your exact exit price (books real P/L)\n"
-    "/skip &lt;id&gt; — cancel a signal you didn't take (frees the engine)\n"
-    "/note &lt;text&gt; — note on the last signal\n"
     "/balance &lt;amount&gt; — set/sync account balance\n"
     "/risk &lt;pct&gt; — set base risk %% per trade\n"
     "/pause · /resume — stop / start pushing signals\n"

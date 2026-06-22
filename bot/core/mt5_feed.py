@@ -17,7 +17,8 @@ try:
 except Exception:  # pragma: no cover - MT5 only on the trading PC
     mt5 = None
 
-_TF = {"M1": "TIMEFRAME_M1", "M5": "TIMEFRAME_M5", "M15": "TIMEFRAME_M15"}
+_TF = {"M1": "TIMEFRAME_M1", "M5": "TIMEFRAME_M5", "M15": "TIMEFRAME_M15",
+       "M30": "TIMEFRAME_M30", "H1": "TIMEFRAME_H1", "H4": "TIMEFRAME_H4"}
 
 
 class MT5Feed:
@@ -86,12 +87,20 @@ class MT5Feed:
 
     # -- data --------------------------------------------------------------- #
     def bars(self, count: int = 600) -> pd.DataFrame:
-        """Rolling tail of CLOSED bars (the live, still-forming bar is dropped)."""
-        tf = getattr(mt5, _TF[self.timeframe])
+        """Rolling tail of CLOSED bars on the configured timeframe."""
+        return self.bars_tf(self.timeframe, count)
+
+    def bars_tf(self, timeframe: str, count: int = 500) -> pd.DataFrame:
+        """Rolling tail of CLOSED bars for ANY timeframe (M5/M15/H1/H4…), used by
+        the multi-timeframe monitor. Same native-clock, drop-the-forming-bar
+        semantics as bars(). Raises on a feed error so the caller can isolate it."""
+        if timeframe not in _TF:
+            raise RuntimeError(f"Unsupported timeframe {timeframe!r}")
+        tf = getattr(mt5, _TF[timeframe])
         # pull count+2 then drop the last (forming) bar
         r = mt5.copy_rates_from_pos(self.symbol, tf, 0, count + 2)
         if r is None or len(r) == 0:
-            raise RuntimeError(f"No rates for {self.symbol}: {mt5.last_error()}")
+            raise RuntimeError(f"No {timeframe} rates for {self.symbol}: {mt5.last_error()}")
         df = pd.DataFrame(r)
         df["time"] = pd.to_datetime(df["time"], unit="s")  # native broker clock, naive
         df = df.rename(columns={"tick_volume": "volume"})

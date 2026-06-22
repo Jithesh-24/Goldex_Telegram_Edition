@@ -20,9 +20,10 @@ from typing import Optional, Tuple
 
 import pandas as pd
 
-# --- put phase2 on the path (its modules import each other by bare name) ----
+# --- put the validation engine on the path (its modules import each other by
+#     bare name) ------------------------------------------------------------
 _PHASE2 = os.path.normpath(
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "phase2")
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "validation")
 )
 if _PHASE2 not in sys.path:
     sys.path.insert(0, _PHASE2)

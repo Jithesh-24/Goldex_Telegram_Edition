@@ -12,12 +12,12 @@ Reports the realistic combined frequency and BLENDED expectancy — the number
 that actually matters for "give me 4-6/day". Reuses the Phase-1 engine + costs
 so it is apples-to-apples with the validated research.
 
-Run from Goldex_Telegram_Edition/ :  python -m phase3_bot.portfolio_backtest
+Run from Goldex_Telegram_Edition/ :  python -m bot.portfolio_backtest
 """
 from __future__ import annotations
 import os, sys
 
-RESEARCH = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "research"))
+RESEARCH = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "engine"))
 sys.path.insert(0, RESEARCH)
 
 import numpy as np

@@ -5,17 +5,17 @@ Confirms evaluate_latest() reproduces, on the live single-bar path, the same
 decisions the research strategies make in batch — for all positive setups —
 and that lot sizing + governor still apply.
 
-Run from Goldex_Telegram_Edition/ :  python -m phase3_bot.smoke_multi
+Run from Goldex_Telegram_Edition/ :  python -m bot.smoke_multi
 """
 from __future__ import annotations
 import os, sys
 import pandas as pd
 
-from .core.multi_engine import MultiEngine, _RESEARCH, SETUP_META, VOLUME_OK_SESSIONS, VOLUME_SETUPS
+from .core.multi_engine import MultiEngine, _ENGINE, SETUP_META, VOLUME_OK_SESSIONS, VOLUME_SETUPS
 from .core import risk
 from .core.settings import load_config, State
 
-sys.path.insert(0, _RESEARCH)
+sys.path.insert(0, _ENGINE)
 from framework import features, data as fdata    # noqa: E402
 from framework.registry import get_registry     # noqa: E402
 import strategies  # noqa: F401,E402

@@ -32,10 +32,10 @@ from typing import Optional, Tuple, List
 import numpy as np
 import pandas as pd
 
-_RESEARCH = os.path.normpath(
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "research"))
-if _RESEARCH not in sys.path:
-    sys.path.insert(0, _RESEARCH)
+_ENGINE = os.path.normpath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "engine"))
+if _ENGINE not in sys.path:
+    sys.path.insert(0, _ENGINE)
 
 from framework import features, data as fdata         # noqa: E402
 from framework.registry import get_registry          # noqa: E402
@@ -49,7 +49,25 @@ SETUP_META = {
     "vwap_volume_continuation": {"tier": 2, "base_conf": 60},
     "tick_volume_expansion":    {"tier": 2, "base_conf": 54},
     "tick_volume_confirmation": {"tier": 2, "base_conf": 56},
+    # higher-timeframe additions, validated on M15/H1/H4 — see bot/multitf_sweep.py
+    "bos_continuation":         {"tier": 1, "base_conf": 70},
+    "london_open_momentum":     {"tier": 1, "base_conf": 70},
+    "fair_value_gap":           {"tier": 2, "base_conf": 60},
+    "vwap_continuation":        {"tier": 2, "base_conf": 58},
+    "trend_pullback":           {"tier": 2, "base_conf": 58},
+    "rsi_pullback_trend":       {"tier": 2, "base_conf": 60},
+    "vwap_rejection_scalp":     {"tier": 2, "base_conf": 60},
+    "range_reversal":           {"tier": 2, "base_conf": 58},
+    "mss_momentum":             {"tier": 2, "base_conf": 56},
 }
+# any registered strategy not listed above still works, with these defaults
+_DEFAULT_META = {"tier": 2, "base_conf": 55}
+
+
+def _meta(name: str) -> dict:
+    return SETUP_META.get(name, _DEFAULT_META)
+
+
 VOLUME_SETUPS = {"tick_volume_expansion", "tick_volume_confirmation"}
 VOLUME_OK_SESSIONS = {"LONDON", "NY"}
 DEFAULT_SETUPS = list(SETUP_META.keys())
@@ -78,7 +96,7 @@ class Dir:
 
 
 def _confidence(setup: str, regime: str, is_long: bool) -> int:
-    base = SETUP_META[setup]["base_conf"]
+    base = _meta(setup)["base_conf"]
     if regime == "TRENDING_UP" and is_long:   base += 8
     elif regime == "TRENDING_DOWN" and not is_long: base += 8
     elif regime == "RANGING_COMPRESSED":       base -= 10
@@ -168,7 +186,7 @@ class MultiEngine:
         for name, sg in candidates:
             is_long = sg.direction == FDir.LONG
             conf = _confidence(name, regime, is_long)
-            key = (SETUP_META[name]["tier"], -conf)
+            key = (_meta(name)["tier"], -conf)
             if best is None or key < best[0]:
                 best = (key, name, sg, conf, is_long)
         _, setup, sg, conf, is_long = best
@@ -197,7 +215,7 @@ class MultiEngine:
         reasoning = [
             f"{setup.replace('_', ' ')} {'LONG' if is_long else 'SHORT'}",
             f"{session} session · {regime} regime",
-            f"confidence {conf}/100 (tier {SETUP_META[setup]['tier']})",
+            f"confidence {conf}/100 (tier {_meta(setup)['tier']})",
         ]
         sig = MultiSignal(
             symbol=self.symbol, direction=Dir("BUY" if is_long else "SELL"),

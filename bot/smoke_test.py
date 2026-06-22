@@ -5,7 +5,7 @@ Offline end-to-end smoke test (no MT5, no Telegram). Validates that:
   * lot sizing + governor + ladder reference compute,
   * the journal logs, exports CSV, and the formatter renders.
 
-Run from Goldex_Telegram_Edition/ :   python -m phase3_bot.smoke_test
+Run from Goldex_Telegram_Edition/ :   python -m bot.smoke_test
 """
 from __future__ import annotations
 import os

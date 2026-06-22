@@ -7,3 +7,4 @@ from . import priceaction      # noqa: F401
 from . import institutional    # noqa: F401
 from . import volume_vwap      # noqa: F401
 from . import orb              # noqa: F401
+from . import scalping_new     # noqa: F401

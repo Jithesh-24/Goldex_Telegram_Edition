@@ -47,22 +47,53 @@ DEFAULT_CONFIG: dict = {
     },
     "trading": {
         "pip_size": 0.10,         # 1 "pip" of gold = $0.10 price (20 pips = $2.00)
-        "max_trades_per_day": 6,  # mission cap
+        "max_trades_per_day": 10,  # generous daily cap; the de-risk governor (not
+                                   # a throttle) is what protects against spirals
         "min_confidence": 50,     # engine quality gate (raise to 65 for tier-1 only)
-        "session_cooldown_min": 20,  # min minutes between pushed signals
+        "session_cooldown_min": 0,  # 0 = no cooldown; re-arms the moment you close
         "evaluate_seconds": 20,   # how often the live loop re-checks the closed bar
         "max_spread_usd": 0.60,   # withhold signals while spread is wider than this
                                   # ($ ask-bid; protects against news/illiquid fills)
-        # The 4 net-positive setups (multi-setup 4-6/day portfolio). Trim to
-        # ["asian_range_breakout","orb_london"] for the high-precision 1-3/day core.
+        # ALL 5 net-positive, robustness-split-validated setups (the full ~4-6/day
+        # portfolio). Trim to ["asian_range_breakout","orb_london"] for the
+        # high-precision 1-3/day core. Only setups proven >0 after cost are listed.
         "setups": [
-            "asian_range_breakout", "orb_london",
+            "asian_range_breakout", "orb_london", "vwap_volume_continuation",
             "tick_volume_expansion", "tick_volume_confirmation",
         ],
         # 24/5: volume setups fire in any session when the market aligns. Set
         # true to restrict them to London/NY (higher edge, less coverage).
         "volume_session_gate": False,
     },
+    # Multi-timeframe monitoring. Each timeframe runs its OWN robust strategy set
+    # (chosen by bot/multitf_sweep.py) so the bot catches setups on M5/M15/H1/H4.
+    # Higher TFs use each strategy's NATIVE stop (stops_mode="strategy") — exactly
+    # what was validated in the sweep; M5 keeps the structure_atr stop. The signal
+    # card tells you which timeframe to go trade. Set "enabled": false to mute a TF.
+    "timeframes": [
+        # "manage" = validated per-TF trade plan (bot/research_management.py):
+        #   fixed=fixed SL/TP · be=move to breakeven at +1R · be_trail=breakeven
+        #   then trail ~1xATR, no fixed TP (let winners run).
+        {"tf": "M5", "enabled": True, "stops_mode": "structure_atr", "history_bars": 600,
+         "manage": "fixed",
+         "setups": ["asian_range_breakout", "orb_london", "vwap_volume_continuation",
+                    "tick_volume_expansion", "tick_volume_confirmation"]},
+        {"tf": "M15", "enabled": True, "stops_mode": "strategy", "history_bars": 500,
+         "manage": "be_trail",
+         "setups": ["orb_london", "asian_range_breakout", "tick_volume_confirmation"]},
+        {"tf": "M30", "enabled": True, "stops_mode": "strategy", "history_bars": 500,
+         "manage": "be_trail",
+         "setups": ["ema20_reclaim_scalp", "tick_volume_confirmation", "bos_continuation"]},
+        {"tf": "H1", "enabled": True, "stops_mode": "strategy", "history_bars": 500,
+         "manage": "be",
+         "setups": ["rsi_pullback_trend", "vwap_rejection_scalp", "range_reversal",
+                    "tick_volume_confirmation"]},
+        {"tf": "H4", "enabled": True, "stops_mode": "strategy", "history_bars": 450,
+         "manage": "be_trail",
+         "setups": ["bos_continuation", "asian_range_breakout", "london_open_momentum",
+                    "vwap_volume_continuation", "fair_value_gap",
+                    "tick_volume_confirmation", "vwap_continuation"]},
+    ],
     "stops": {
         # BALANCED STRUCTURE stops (not too wide, not too tight). The SL is
         # anchored to the recent micro-swing extreme (last micro_lookback bars)
@@ -82,7 +113,8 @@ DEFAULT_CONFIG: dict = {
     },
     "risk": {
         # Risk-based dynamic compounding (NOT the ladder's fixed lots).
-        "base_risk_pct": 1.5,     # % of balance risked per trade at full size
+        "base_risk_pct": 2.0,     # % per trade — HALF-KELLY for the measured edge
+                                  # (bot/research_management.py: full-Kelly ~4.1%)
         "min_lot": 0.01,
         "max_lot": 50.0,
         "lot_step": 0.01,
@@ -91,10 +123,20 @@ DEFAULT_CONFIG: dict = {
         # the account, but NEVER fully halt — it keeps trading (min 0.25x) to
         # recover. Smaller bets when losing is what makes recovery survivable.
         "derisk_after_losses": [1.0, 1.0, 0.6, 0.4, 0.3, 0.25],
-        # Daily halts DISABLED (0 = off) so the bot works the whole day to
-        # recover. Set daily_loss_halt_R negative / _pct positive to re-arm.
-        "daily_loss_halt_R": 0,
-        "daily_loss_halt_pct": 0,
+        # Anti-spiral halts (ENABLED). The bot stops pushing signals for the rest
+        # of the UTC day once EITHER trips, then resets next day:
+        "daily_loss_halt_R": -3.0,    # stop after -3R realised on the day
+        "daily_loss_halt_pct": 15.0,  # ...or after a 15% drawdown from day-start
+        # Hard anti-blow-up backstop: halt entirely if balance falls to this % of
+        # the starting balance (needs a manual /balance reset to resume).
+        "min_balance_floor_pct": 40.0,
+        # Max risk a SINGLE trade may carry, as % of balance. Because the broker
+        # min lot (0.01) can't size below a floor, a wide stop on a small account
+        # can risk far more than base_risk_pct. If even the min lot would risk MORE
+        # than this, the signal is WITHHELD ("stop too wide for balance"). This is
+        # what makes higher timeframes auto-unlock only once the account is big
+        # enough to size their wider stops safely. 0 = disabled.
+        "max_risk_pct_per_trade": 10.0,
     },
     "news": {
         # Economic-calendar gating. Gold reacts hardest to high-impact USD
@@ -116,6 +158,10 @@ DEFAULT_CONFIG: dict = {
         ],
     },
     "journal": {"db_file": "journal.db"},
+    # Automatic end-of-day journal pushed to Telegram (the day's trades + why-no-
+    # trade summary), plus a reminder of any signal still open/pending. Fires once
+    # per UTC day at/after utc_hour (21:00 UTC = NY session close).
+    "daily_report": {"enabled": True, "utc_hour": 21},
     "log": {
         # Mirror the live terminal stream (candles, signals, connection/Telegram
         # status) into a daily file under data/logs/ for a persistent audit trail.
@@ -169,6 +215,7 @@ class State:
     last_signal_ts: str = ""            # ISO ts of last pushed signal (cooldown)
     last_signal_date: str = ""          # ISO date the engine last fired (1/day rule)
     day_start_balance: float = 10.0
+    last_report_date: str = ""          # ISO date the end-of-day journal was sent
 
     def roll_day(self, today: str) -> bool:
         """Reset daily counters when the UTC date changes. Returns True if rolled."""

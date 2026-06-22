@@ -4,6 +4,10 @@
 pandas>=2.0
 numpy>=1.24
 
+# Parquet engine — needed by the backtest/validation tools and pull_symbol.py
+# (read/write the bundled dataset). The LIVE bot does not require it.
+pyarrow>=12.0
+
 # Live MT5 market feed. Windows-only; required to RUN the bot live, not for
 # backtests/smoke tests (those use the bundled parquet dataset).
 MetaTrader5>=5.0.45 ; platform_system == "Windows"
