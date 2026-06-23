@@ -16,6 +16,7 @@
     "contract_size": 100.0
   },
   "journal": { "db_file": "journal.db" },
+  "news": { "enabled": true, "block_before_min": 30, "block_after_min": 15, "impacts": ["High"], "currencies": ["USD","EUR","GBP","JPY","AUD","CAD"], "auto_update": true, "calendar_file": "news_calendar.json" },
   "multi_trader": {
     "timeframe": "M30",
     "poll_seconds": 20,
@@ -47,6 +48,8 @@
       "reversal_exit": true,
       "place_tp": false
     },
+
+    "guards": { "stale_bar_factor": 2.5, "spread_gate_mult": 3.0 },
 
     "_book_comment": "Behaviour-matched: momentum/breakout on indices+gold (M30; DOW/DAX H1), mean-reversion/fade on FX (H1; GBPUSD M30). Per-symbol timeframe. Regime is a HARD gate (regime_gate.py).",
     "book": {

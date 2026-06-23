@@ -43,6 +43,7 @@ from .telegram_client import TelegramClient
 from .runlog import RunLog
 from . import clusters, regime_gate
 from . import risk_engine as RE
+from .news import NewsFilter
 from .position_manager import PositionManager, ManagedPosition
 
 _TF = {"M5": "TIMEFRAME_M5", "M15": "TIMEFRAME_M15", "M30": "TIMEFRAME_M30",
@@ -140,6 +141,19 @@ class MultiTrader:
             be_buffer_frac=float(ex_cfg.get("be_buffer_frac", 0.05)),
             reversal_exit_on=bool(ex_cfg.get("reversal_exit", True)),
             log=lambda m: self.rlog.write(m))
+
+        # --- protective guards: news, spread, stale feed ------------------- #
+        guards = mc.get("guards", {})
+        self.stale_factor = float(guards.get("stale_bar_factor", 2.5))
+        self.spread_gate_mult = float(guards.get("spread_gate_mult", 3.0))
+        # news gates NEW entries around high-impact events for the currencies we
+        # trade (USD drives gold+indices; majors/crosses add their own legs).
+        ncfg = dict(cfg.get("news", {}))
+        ncfg.setdefault("enabled", True)
+        ncfg.setdefault("currencies", ["USD", "EUR", "GBP", "JPY", "AUD", "CAD"])
+        ncfg.setdefault("impacts", ["High"])
+        self.news = NewsFilter(os.path.normpath(
+            os.path.join(os.path.dirname(__file__), "..", "data")), ncfg)
 
         acc = self.executor.account()
         self.login = acc.login if acc else 0
@@ -335,6 +349,15 @@ class MultiTrader:
         # mark each side at the price it would CLOSE at (BUY closes on bid)
         return float(t.bid if direction == "BUY" else t.ask)
 
+    def _link_ok(self) -> bool:
+        """True only when the terminal is up AND connected to the broker. A dropped
+        connection must NOT be read as 'no positions' — that would false-close live
+        trades. When down we skip the whole cycle and retry."""
+        ti = mt5.terminal_info()
+        if ti is None or not getattr(ti, "connected", False):
+            return False
+        return mt5.account_info() is not None
+
     # --------------------------------------------------------- persistence #
     def _save_portfolio(self):
         try:
@@ -435,6 +458,10 @@ class MultiTrader:
     def _reconcile(self):
         """Detect closed positions, write back outcome + MFE/MAE, feed the cooldown
         book, and refresh the high-water mark."""
+        if mt5.positions_get() is None:
+            # link error returns None (NOT an empty tuple) — never treat that as
+            # "all positions closed", or a blip would false-close live trades.
+            return
         live = {p.ticket for p in self.executor.open_positions()}
         for ticket in list(self.managed):
             if ticket in live:
@@ -502,6 +529,11 @@ class MultiTrader:
                             f"waiting for next close")
             return
         ctx.last_bar = newbar
+        # stale-feed guard: if the latest bar is far older than its own width, the
+        # feed is frozen / market effectively closed for this symbol — don't act.
+        age_min = (dt.datetime.utcnow() - newbar.to_pydatetime()).total_seconds() / 60.0
+        if age_min > self.stale_factor * _TF_MIN[ctx.tf]:
+            return
         spread = self._spread(ctx.symbol)
         sig, reject = ctx.engine.evaluate_latest(df, spread_usd=spread)
         if sig is None:
@@ -516,6 +548,18 @@ class MultiTrader:
         blocked, why = self.re.cooldown.blocked(sig.setup, ctx.symbol)
         if blocked:
             self.rlog.write(f"[{ctx.symbol}] {sig.setup} {why}")
+            return
+        # --- spread gate: skip entries when spread blows out vs its median - #
+        med = self._spread_median(ctx.symbol)
+        if (med and spread and len(self._spread_hist.get(ctx.symbol, ())) >= 20
+                and spread > self.spread_gate_mult * med):
+            self.rlog.write(f"[{ctx.symbol}] {sig.setup} SPREAD-SKIP "
+                            f"{spread:.5f} > {self.spread_gate_mult:.0f}x median {med:.5f}")
+            return
+        # --- news gate: block NEW entries around high-impact events -------- #
+        nblk, nwhy = self.news.blocked()
+        if nblk:
+            self.rlog.write(f"[{ctx.symbol}] {sig.setup} NEWS-SKIP: {nwhy}")
             return
 
         # --- Layer 5: emergency breaker ----------------------------------- #
@@ -605,8 +649,27 @@ class MultiTrader:
             f"({'demo' if acc.is_demo else 'REAL'}) equity ${acc.equity:.2f} — "
             f"{len(self.symbols)} symbols — risk {self.re.cfg.base_risk_pct}% base, "
             f"heat {self.re.cfg.portfolio_heat_pct}% — RUNNING")
+        link_down = False
         while not self._stop:
             try:
+                # connection guard: if the broker link is down, pause ALL work and
+                # retry. Never process positions on a dead link (would false-close).
+                if not self._link_ok():
+                    if not link_down:
+                        self.rlog.write("[LINK] terminal/broker disconnected — pausing; "
+                                        "open trades stay protected by broker SL. Retrying…")
+                        link_down = True
+                    try:
+                        mt5.initialize()
+                    except Exception:
+                        pass
+                    time.sleep(self.poll)
+                    continue
+                if link_down:
+                    link_down = False
+                    self.rlog.write("[LINK] reconnected — re-syncing positions and resuming")
+                    self._rebuild_managed()      # adopt/re-sync after the outage
+                self.news.maybe_daily_update()
                 self._roll_day()
                 acc = self.executor.account()
                 self._reconcile()
