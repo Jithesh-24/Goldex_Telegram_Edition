@@ -352,9 +352,10 @@ class MultiTrader:
         self._take(ctx, sig, df.index[-1], spread)
 
     def _take(self, ctx: SymbolCtx, sig, bar_time, spread):
+        sl_dist = abs(sig.entry - sig.stop_loss)      # strategy's stop DISTANCE
         res = self.executor.place(
             symbol=ctx.symbol, direction=sig.direction.value,
-            sl=sig.stop_loss, tp=sig.take_profit,
+            sl_dist=sl_dist, rr=sig.reward_risk, ref_entry=sig.entry,
             balance=self.executor.account().balance, risk_pct=self.risk_pct,
             comment=f"{self.tf}:{sig.setup}")
         if not res.ok:
@@ -363,9 +364,9 @@ class MultiTrader:
             return
         sid = self.journal.add_signal(
             bar_time=bar_time, symbol=ctx.symbol, direction=sig.direction.value,
-            entry=res.entry, stop_loss=sig.stop_loss, take_profit=sig.take_profit,
-            sl_pips=abs(res.entry - sig.stop_loss) / ctx.point,
-            tp_pips=abs(sig.take_profit - res.entry) / ctx.point,
+            entry=res.entry, stop_loss=res.sl, take_profit=res.tp,
+            sl_pips=abs(res.entry - res.sl) / ctx.point,
+            tp_pips=abs(res.tp - res.entry) / ctx.point,
             reward_risk=sig.reward_risk, confidence=sig.confidence, regime=sig.regime,
             lot=res.lot, dollar_risk=res.risk_usd, dollar_reward=res.risk_usd * sig.reward_risk,
             ladder_level=0, balance_at=self.executor.account().balance,
@@ -373,11 +374,11 @@ class MultiTrader:
         tag = "🟡 DRY-RUN" if res.dry_run else "🟢 LIVE"
         self.notify(
             f"{tag} <b>{ctx.symbol} {sig.direction.value}</b> · {sig.setup}\n"
-            f"Entry <b>{res.entry}</b>  SL <b>{sig.stop_loss}</b>  TP <b>{sig.take_profit}</b>\n"
+            f"Entry <b>{res.entry}</b>  SL <b>{res.sl}</b>  TP <b>{res.tp}</b>\n"
             f"Lot {res.lot}  risk ${res.risk_usd:.2f} ({res.risk_pct:.1f}%)  RR 1:{sig.reward_risk}\n"
             f"{sig.session} · {sig.regime} · conf {sig.confidence}/100  (#{sid})")
         self.rlog.write(f"[{tag}] {ctx.symbol} {sig.direction.value} {sig.setup} "
-                        f"entry={res.entry} sl={sig.stop_loss} tp={sig.take_profit} "
+                        f"entry={res.entry} sl={res.sl} tp={res.tp} "
                         f"lot={res.lot} risk=${res.risk_usd:.2f}")
         if not res.dry_run and res.ticket:
             self.tracked[res.ticket] = TradeRef(res.ticket, ctx.symbol,

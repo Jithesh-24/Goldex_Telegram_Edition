@@ -150,10 +150,16 @@ class Executor:
         return lot, lot * risk_per_lot
 
     # -- placement ---------------------------------------------------------- #
-    def place(self, *, symbol: str, direction: str, sl: float, tp: float,
-              balance: float, risk_pct: float, comment: str = "goldex") -> PlaceResult:
+    def place(self, *, symbol: str, direction: str, sl_dist: float, rr: float,
+              balance: float, risk_pct: float, ref_entry: Optional[float] = None,
+              max_slip_frac: float = 0.5, comment: str = "goldex") -> PlaceResult:
         """Size and place a market order under the envelope. direction = BUY/SELL.
-        Entry is the live ask(BUY)/bid(SELL). SL/TP are absolute prices."""
+
+        SL/TP are anchored to the ACTUAL fill price (live ask/bid) using the
+        strategy's stop DISTANCE `sl_dist` and reward:risk `rr`, so entry slippage
+        between the signal bar and the fill can't distort the reward:risk. If price
+        has already drifted more than `max_slip_frac` of the stop from the signal
+        entry, the setup is stale and the trade is skipped."""
         direction = direction.upper()
         # --- envelope: concurrency + per-symbol dedup ---------------------- #
         if self.open_count() >= self.max_open:
@@ -170,10 +176,26 @@ class Executor:
         if info is None or tick is None:
             return PlaceResult(False, f"no quote for {symbol}", symbol=symbol)
 
-        entry = float(tick.ask if direction == "BUY" else tick.bid)
-        sl_distance = abs(entry - sl)
+        sl_distance = abs(float(sl_dist))
         if sl_distance <= 0:
             return PlaceResult(False, "non-positive stop distance", symbol=symbol)
+
+        entry = float(tick.ask if direction == "BUY" else tick.bid)
+        # stale-entry guard: don't chase a signal whose price already ran away.
+        if ref_entry is not None and abs(entry - float(ref_entry)) > max_slip_frac * sl_distance:
+            return PlaceResult(False,
+                f"entry drifted {abs(entry - float(ref_entry)):.5f} "
+                f"(> {max_slip_frac:.0%} of stop) — stale signal, skipped",
+                symbol=symbol, direction=direction)
+
+        # anchor SL/TP to the ACTUAL fill so RR is preserved regardless of slippage
+        dg = int(getattr(info, "digits", 2) or 2)
+        if direction == "BUY":
+            sl = round(entry - sl_distance, dg)
+            tp = round(entry + rr * sl_distance, dg)
+        else:
+            sl = round(entry + sl_distance, dg)
+            tp = round(entry - rr * sl_distance, dg)
 
         target_risk = balance * (risk_pct / 100.0)
         lot, risk_usd = self.lot_for_risk(info, sl_distance, target_risk)
