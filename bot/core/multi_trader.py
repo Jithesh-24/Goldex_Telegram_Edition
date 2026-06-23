@@ -1,21 +1,24 @@
 """
-Multi-symbol M30 automated trader.
+Multi-symbol adaptive auto-trader (the redesigned spine).
 
-The spine of the redesigned bot. Every closed M30 bar, for each symbol in the
-roster, it runs that symbol's strategy set (the loose, evidence-seeded basket),
-and when a setup fires it:
-  1. sizes + places a REAL market order via Executor (dry-run until armed),
-  2. fires a Telegram mirror alert so you can copy it on your own account,
-  3. journals the trade,
-and on every cycle it reconciles positions that have closed (SL/TP hit) and
-alerts you with the realised P&L.
+Every closed bar (per-symbol timeframe), for each instrument in the BOOK, it runs
+that instrument's strategy set, HARD-gates the signal on market regime, sizes it
+through the adaptive 5-layer risk engine, and places a REAL market order with NO
+fixed take-profit — the trade is then handed to the position manager which locks
+breakeven, trails the move, and cuts on a true reversal. Every cycle it manages
+open trades, reconciles closes (writing back outcome + MFE/MAE), and writes a
+heartbeat so silence is a real alarm.
 
-Safety envelope (Medium): <=3 concurrent positions, per-trade risk cap, a daily
-loss halt and a balance floor — a SURVIVAL floor so a loose bot can't blow the
-demo before we have logs to tighten it from. Strategy selectivity is loose on
-purpose; we tighten from the daily log reviews, not up front.
+Design (from the full audit, see memory):
+  * Awareness   — MFE/MAE + outcome write-back; persistent state; magic-filtered;
+                  heartbeat. The bot is never flying blind.
+  * Survival    — 5-layer risk engine (heat, correlation caps, drawdown scaling,
+                  strategy cooldown, emergency breaker). ONE hard stop only.
+  * Harness     — trailing exits (no fixed TP) to capture the move + cut reversals.
+  * Edge        — behaviour-matched roster: momentum on indices/gold, mean-
+                  reversion on FX; per-symbol timeframe; regime as a hard gate.
 
-Run:  python -m bot.run --multi        (dry-run unless config arms it)
+Run:  python -m bot.run --multi --live      (LIVE orders; dry-run without --live)
 """
 from __future__ import annotations
 
@@ -23,7 +26,8 @@ import datetime as dt
 import json
 import os
 import time
-from dataclasses import dataclass, field
+from collections import deque
+from dataclasses import dataclass
 from typing import Dict, List, Optional
 
 try:
@@ -37,100 +41,110 @@ from .executor import Executor
 from .journal import Journal
 from .telegram_client import TelegramClient
 from .runlog import RunLog
+from . import clusters, regime_gate
+from . import risk_engine as RE
+from .position_manager import PositionManager, ManagedPosition
 
 _TF = {"M5": "TIMEFRAME_M5", "M15": "TIMEFRAME_M15", "M30": "TIMEFRAME_M30",
        "H1": "TIMEFRAME_H1", "H4": "TIMEFRAME_H4"}
+_TF_MIN = {"M5": 5, "M15": 15, "M30": 30, "H1": 60, "H4": 240}
 
-# Logical instrument -> the name prefixes brokers use for it. The resolver matches
-# the connected broker's actual symbol list against these, so the SAME roster runs
-# on any broker/account without hardcoding one broker's naming (GOLD.i# on XM,
-# XAUUSD elsewhere, US100Cash#/NAS100/USTEC for the Nasdaq, etc.).
+# Logical instrument -> broker name prefixes. Same BOOK runs on any broker.
 INSTRUMENTS: Dict[str, List[str]] = {
     "gold":   ["XAUUSD", "GOLD"],
     "nas100": ["US100", "NAS100", "USTEC", "USTECH", "NDX", "NAS"],
-    "dow":    ["US30", "DJ30", "WS30", "DOW", "US30"],
+    "dow":    ["US30", "DJ30", "WS30", "DOW"],
     "sp500":  ["US500", "SPX500", "SP500", "SPX"],
     "dax":    ["GER40", "GER30", "DE40", "DE30", "DAX"],
-    "gbpusd": ["GBPUSD"],
-    "eurusd": ["EURUSD"],
-    "usdjpy": ["USDJPY"],
+    "gbpusd": ["GBPUSD"], "eurusd": ["EURUSD"], "usdjpy": ["USDJPY"],
+    "gbpjpy": ["GBPJPY"], "eurjpy": ["EURJPY"],
+    "audusd": ["AUDUSD"], "usdcad": ["USDCAD"],
 }
 _MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG",
            "SEP", "OCT", "NOV", "DEC")
 
-# Loose-first roster keyed by LOGICAL instrument (resolved to the broker's real
-# symbol at startup). Seeded from the per-symbol robust map (goldex-edge-map) plus
-# a few extras for coverage; we trim it down from the daily log reviews.
-DEFAULT_ROSTER: Dict[str, List[str]] = {
-    "gold":   ["ema20_reclaim_scalp", "tick_volume_confirmation", "bos_continuation",
-               "asian_range_breakout", "vwap_volume_continuation"],
-    "nas100": ["ny_open_momentum", "rsi_pullback_trend", "bos_continuation",
-               "vwap_continuation", "fair_value_gap", "tick_volume_confirmation"],
-    "dow":    ["tick_volume_expansion", "vwap_volume_continuation", "asian_range_breakout",
-               "trend_pullback", "tick_volume_confirmation"],
-    "sp500":  ["bos_continuation", "fair_value_gap", "asian_range_breakout",
-               "ema20_reclaim_scalp"],
-    "dax":    ["bos_continuation", "vwap_continuation", "fair_value_gap",
-               "asian_range_breakout"],
-    "gbpusd": ["range_reversal", "bos_continuation", "vwap_continuation"],
-    "eurusd": ["bos_continuation", "vwap_continuation", "range_reversal"],
-    "usdjpy": ["bos_continuation", "trend_pullback", "vwap_continuation"],
+# Behaviour-matched BOOK (evidence-seeded, see goldex-roster-by-behavior memory):
+#   indices + gold  -> momentum/breakout, M30 (DOW/DAX H1)
+#   FX majors+crosses -> mean-reversion/fade, H1 (GBPUSD M30 range_reversal kept)
+# Each entry = {tf, setups}. Cluster + style are derived (clusters / regime_gate).
+DEFAULT_BOOK: Dict[str, dict] = {
+    "gold":   {"tf": "M30", "setups": ["ema20_reclaim_scalp", "tick_volume_confirmation",
+                                       "bos_continuation", "asian_range_breakout",
+                                       "vwap_volume_continuation"]},
+    "nas100": {"tf": "M30", "setups": ["bos_continuation", "fair_value_gap",
+                                       "vwap_volume_continuation", "tick_volume_confirmation",
+                                       "asian_range_breakout"]},
+    "sp500":  {"tf": "M30", "setups": ["bos_continuation", "fair_value_gap",
+                                       "asian_range_breakout", "ema20_reclaim_scalp"]},
+    "dow":    {"tf": "H1",  "setups": ["bos_continuation", "asian_range_breakout",
+                                       "trend_pullback", "vwap_volume_continuation"]},
+    "dax":    {"tf": "H1",  "setups": ["bos_continuation", "fair_value_gap",
+                                       "asian_range_breakout", "vwap_volume_continuation"]},
+    "usdjpy": {"tf": "H1",  "setups": ["vwap_reversion", "orb_failure", "range_reversal"]},
+    "eurusd": {"tf": "H1",  "setups": ["orb_failure", "range_reversal", "vwap_rejection_scalp"]},
+    "gbpusd": {"tf": "M30", "setups": ["range_reversal", "momentum_exhaustion_fade", "orb_failure"]},
+    "gbpjpy": {"tf": "H1",  "setups": ["asian_range_breakout", "round_number_reversal",
+                                       "ny_reversal", "range_reversal"]},
+    "eurjpy": {"tf": "H1",  "setups": ["vwap_reversion", "deep_pullback_recovery"]},
+    "audusd": {"tf": "H1",  "setups": ["london_open_momentum", "range_reversal"]},
+    "usdcad": {"tf": "H1",  "setups": ["range_reversal", "orb_failure"]},
 }
 
 
 @dataclass
 class SymbolCtx:
     symbol: str
+    key: str                 # logical roster key (for cluster lookup)
+    tf: str                  # per-symbol timeframe
+    cluster: str
     engine: MultiEngine
     digits: int
     point: float
     last_bar: Optional[pd.Timestamp] = None
-
-
-@dataclass
-class TradeRef:
-    ticket: int
-    symbol: str
-    direction: str
-    lot: float
-    entry: float
+    primed: bool = False
 
 
 class MultiTrader:
     def __init__(self, cfg: dict, *, dry_run: Optional[bool] = None, mode: str = "auto"):
         if mt5 is None:
             raise RuntimeError("MetaTrader5 not installed on this machine.")
-        # "auto"   = the executing auto-trader (start_bot.bat)
-        # "signal" = the Telegram signal edition (start_bot_telegram.bat): no orders,
-        #            emits only the single best signal at a time for manual trading.
         self.mode = "signal" if mode == "signal" else "auto"
         self.cfg = cfg
         mc = cfg.get("multi_trader", {})
-        self.tf = mc.get("timeframe", "M30")
-        self.poll = int(mc.get("poll_seconds", 30))
-        self.history = int(mc.get("history_bars", 500))
-        self.risk_pct = float(mc.get("risk_pct", 2.0))
+        self.poll = int(mc.get("poll_seconds", 20))
+        self.history = int(mc.get("history_bars", 600))
         self.min_conf = int(mc.get("min_confidence", 45))
-        self.daily_loss_pct = float(mc.get("daily_loss_halt_pct", 10.0))
-        self.floor_pct = float(mc.get("balance_floor_pct", 45.0))
-        env = mc.get("envelope", {})
+        self.default_tf = mc.get("timeframe", "M30")     # fallback for flat rosters
         self.dry_run = mc.get("dry_run", True) if dry_run is None else dry_run
+
+        # ---- risk engine + exits config ---------------------------------- #
+        self.re = RE.RiskEngine(RE.config_from(mc.get("risk_engine", {})))
+        ex_cfg = mc.get("exits", {})
+        self.place_tp = bool(ex_cfg.get("place_tp", False))   # False = trailing owns exits
 
         if not mt5.initialize():
             raise RuntimeError(f"MT5 initialize failed: {mt5.last_error()}")
 
+        # executor: keep one-per-symbol; the risk engine (not a count) governs size.
+        # Per-trade hard ceiling = the portfolio heat cap, so a broker MIN-LOT that
+        # can't size down on a tiny account can never risk more than the whole heat
+        # budget in one trade (wide-stop symbols auto-unlock as the account grows).
         self.executor = Executor(
-            max_open_positions=int(env.get("max_open_positions", 3)),
-            max_risk_pct=float(env.get("max_risk_pct", 6.0)),
-            dry_run=self.dry_run)
+            max_open_positions=int(mc.get("envelope", {}).get("max_open_positions", 50)),
+            max_risk_pct=float(self.re.cfg.portfolio_heat_pct),
+            one_per_symbol=True, dry_run=self.dry_run)
+        self.pm = PositionManager(
+            self.executor,
+            arm_r=float(ex_cfg.get("arm_r", 1.0)),
+            trail_r=float(ex_cfg.get("trail_r", 0.75)),
+            be_buffer_frac=float(ex_cfg.get("be_buffer_frac", 0.05)),
+            reversal_exit_on=bool(ex_cfg.get("reversal_exit", True)),
+            log=lambda m: self.rlog.write(m))
 
-        # account FIRST, so logs + journal can be namespaced per account.
         acc = self.executor.account()
         self.login = acc.login if acc else 0
         self.is_demo = acc.is_demo if acc else True
 
-        # Telegram exists ONLY in the signal edition. The auto-trader has ZERO
-        # Telegram dependency — it just trades and writes its log. No token needed.
         if self.mode == "signal":
             tg = cfg.get("telegram", {})
             token = (tg.get("bot_token") or os.environ.get("TELEGRAM_BOT_TOKEN")
@@ -141,20 +155,20 @@ class MultiTrader:
             self.chat_id = ""
             self.tg = None
 
-        # SEPARATE records per account + mode: the live trader logs under
-        # data/logs/live/<login>/ and its own journal_live_<login>.db, so it never
-        # mixes with the signal edition (python -m bot.run -> data/logs/, journal.db)
-        # or with a different account you switch to later.
         tag = str(self.login) if self.login else "unknown"
         sub = "signal" if self.mode == "signal" else "live"
         self.rlog = RunLog(os.path.join(self._data_dir(), "logs", sub, tag))
         self.journal = Journal(f"journal_{sub}_{tag}.db")
 
-        roster = mc.get("roster", DEFAULT_ROSTER)
-        stops = {"mode": "strategy"}   # keep the strategy's own SL/TP — matches what we backtested
+        # ---- build the book (per-symbol tf/cluster/setups) --------------- #
+        book = mc.get("book") or self._book_from_legacy(mc) or DEFAULT_BOOK
+        stops = {"mode": "strategy"}          # strategy-native SL distance (good per audit)
         all_names = [s.name for s in (mt5.symbols_get() or [])]
         self.symbols: Dict[str, SymbolCtx] = {}
-        for key, setups in roster.items():
+        for key, spec in book.items():
+            spec = spec if isinstance(spec, dict) else {"tf": self.default_tf, "setups": spec}
+            tf = spec.get("tf", self.default_tf)
+            setups = spec.get("setups", [])
             concrete = self._resolve(key, all_names)
             if not concrete:
                 self.rlog.write(f"[SKIP] '{key}': no matching symbol on {self._broker_name()}")
@@ -165,29 +179,50 @@ class MultiTrader:
                 continue
             eng = MultiEngine(symbol=concrete, setups=setups, min_confidence=self.min_conf,
                               stops=stops, digits=info.digits, pip_size=info.point)
-            self.symbols[concrete] = SymbolCtx(concrete, eng, info.digits, info.point)
-            if concrete.upper() != str(key).upper():
-                self.rlog.write(f"[RESOLVE] '{key}' -> {concrete}")
+            self.symbols[concrete] = SymbolCtx(concrete, key, tf, clusters.cluster_of(key),
+                                               eng, info.digits, info.point)
+            self.rlog.write(f"[BOOK] {key} -> {concrete}  {tf}  cluster={clusters.cluster_of(key)}  "
+                            f"setups={','.join(setups)}")
 
-        self.tracked: Dict[int, TradeRef] = {}
+        # ---- portfolio state (persisted; survives restarts) -------------- #
+        self.managed: Dict[int, ManagedPosition] = {}
         self.day = dt.date.today().isoformat()
-        self.day_start_balance = acc.balance if acc else 0.0
-        self.start_balance = self.day_start_balance
+        eq = acc.equity if acc else 0.0
+        self.peak_equity = eq
+        self.day_start_equity = eq
+        self.start_balance = acc.balance if acc else 0.0
         self.halted = False
-        # Telegram control: start PAUSED so trading only begins when you send
-        # /start, and can be /stop-ped any time without killing the process.
-        self.paused = False             # auto-trader trades on launch; close window = stop
+        self.halt_reason = ""
+        self._spread_hist: Dict[str, deque] = {}
+        self._last_heartbeat = 0.0
         self._stop = False
-        self._pending_sig = None        # signal-mode: the one live signal we're tracking
-        # broker server clock vs UTC — normalise live bars so session tagging
-        # (London/NY/Asia, defined in UTC) is correct on any broker/DST.
+        self.paused = False
+        self._pending_sig = None
+
+        self._portfolio_path = os.path.join(
+            self._data_dir(), f"portfolio_{self.mode}_{tag}.json")
+        self._load_portfolio()
+        # Re-baseline on a FLAT start: if nothing is open, whatever the balance is
+        # now IS the baseline — so manually changing the account balance (the user
+        # funds it to $82, $500, etc.) is never mistaken for a drawdown. We only
+        # keep a persisted high-water / day-start across a restart when trades are
+        # actually open (genuine mid-session crash recovery).
+        flat = len(self.executor.open_positions()) == 0
+        if flat and (abs(eq - self.peak_equity) > 1e-6 or abs(eq - self.day_start_equity) > 1e-6):
+            self.rlog.write(f"[REBASE] flat start — baseline reset to equity ${eq:.2f} "
+                            f"(was peak ${self.peak_equity:.2f}, day-start ${self.day_start_equity:.2f})")
+            self.peak_equity = eq
+            self.day_start_equity = eq
+        self.peak_equity = max(self.peak_equity, eq)
+
         cfg_off = mc.get("broker_utc_offset", None)
         self._cfg_offset = cfg_off
         self.utc_offset = int(cfg_off) if cfg_off is not None else self._detect_offset()
         self.rlog.write(f"[CLOCK] broker UTC offset {self.utc_offset:+d}h "
                         f"({'config' if cfg_off is not None else 'auto-detected'})")
+        self._rebuild_managed()               # adopt any live positions after a restart
 
-    # -- helpers ------------------------------------------------------------ #
+    # ---------------------------------------------------------------- helpers #
     def _data_dir(self):
         return os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "data"))
 
@@ -210,16 +245,20 @@ class MultiTrader:
     def _clean(name: str) -> str:
         return "".join(ch for ch in name.upper() if ch.isalnum())
 
+    def _book_from_legacy(self, mc: dict) -> Optional[dict]:
+        """Adapt an old flat {'roster': {key:[setups]}} config to the book format
+        (global timeframe), so old configs still load."""
+        roster = mc.get("roster")
+        if not roster:
+            return None
+        tf = mc.get("timeframe", self.default_tf)
+        return {k: {"tf": tf, "setups": v} for k, v in roster.items()}
+
     def _resolve(self, key: str, all_names: List[str]) -> Optional[str]:
-        """Map a roster key to a concrete tradeable symbol on the connected broker.
-        An exact symbol name is used as-is; otherwise the key is treated as a
-        logical instrument and matched against the broker's symbol list."""
-        # exact name already on this broker? use it.
         if key in all_names and mt5.symbol_select(key, True):
             return key
         patterns = INSTRUMENTS.get(str(key).lower())
         if patterns is None:
-            # unknown key that isn't a real symbol — try it as a bare prefix
             patterns = [self._clean(key)]
         best, best_score = None, -1e9
         for name in all_names:
@@ -229,7 +268,7 @@ class MultiTrader:
             score = -0.1 * len(name)
             up = name.upper()
             if "-" in name or any(m in up for m in _MONTHS):
-                score -= 100              # expiry-dated future, not the spot/cash
+                score -= 100
             if "CASH" in up:
                 score += 5
             if name.endswith("#"):
@@ -246,9 +285,6 @@ class MultiTrader:
         return None
 
     def _detect_offset(self) -> int:
-        """Broker server clock minus UTC, in whole hours, from the freshest tick.
-        Falls back to 0 if no fresh tick is available (market closed at startup)."""
-        import time as _t
         probes = list(self.symbols) + ["EURUSD", "EURUSD#", "GBPUSD#", "XAUUSD"]
         freshest = None
         for sym in probes:
@@ -262,70 +298,175 @@ class MultiTrader:
         off = round((server_wall - dt.datetime.utcnow()).total_seconds() / 3600)
         return off if -12 <= off <= 14 else 0
 
-    def _bars(self, symbol: str) -> Optional[pd.DataFrame]:
-        tf = getattr(mt5, _TF[self.tf])
-        r = mt5.copy_rates_from_pos(symbol, tf, 0, self.history + 2)
+    def _bars(self, symbol: str, tf: str) -> Optional[pd.DataFrame]:
+        rates_tf = getattr(mt5, _TF[tf])
+        r = mt5.copy_rates_from_pos(symbol, rates_tf, 0, self.history + 2)
         if r is None or len(r) == 0:
             return None
         df = pd.DataFrame(r)
         df["time"] = pd.to_datetime(df["time"], unit="s")
         df = df.rename(columns={"tick_volume": "volume"}).set_index("time").sort_index()
-        df = df[["open", "high", "low", "close", "volume"]].iloc[:-1]   # drop forming bar
+        df = df[["open", "high", "low", "close", "volume"]].iloc[:-1]
         if self.utc_offset:
-            # server wall-clock -> UTC, so UTC-defined sessions tag correctly
             df.index = df.index - pd.Timedelta(hours=self.utc_offset)
         return df[~df.index.duplicated(keep="first")]
 
     def _spread(self, symbol: str) -> Optional[float]:
         t = mt5.symbol_info_tick(symbol)
-        return round(float(t.ask - t.bid), 5) if t else None
+        if not t:
+            return None
+        sp = round(float(t.ask - t.bid), 6)
+        hist = self._spread_hist.setdefault(symbol, deque(maxlen=200))
+        if sp > 0:
+            hist.append(sp)
+        return sp
 
-    # -- core --------------------------------------------------------------- #
+    def _spread_median(self, symbol: str) -> Optional[float]:
+        hist = self._spread_hist.get(symbol)
+        if not hist:
+            return None
+        s = sorted(hist)
+        return s[len(s) // 2]
+
+    def _price(self, symbol: str, direction: str) -> Optional[float]:
+        t = mt5.symbol_info_tick(symbol)
+        if not t:
+            return None
+        # mark each side at the price it would CLOSE at (BUY closes on bid)
+        return float(t.bid if direction == "BUY" else t.ask)
+
+    # --------------------------------------------------------- persistence #
+    def _save_portfolio(self):
+        try:
+            data = {
+                "peak_equity": self.peak_equity,
+                "day": self.day,
+                "day_start_equity": self.day_start_equity,
+                "cooldown": self.re.cooldown.to_dict(),
+                "managed": {str(k): v.to_dict() for k, v in self.managed.items()},
+            }
+            with open(self._portfolio_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+        except Exception as e:
+            self.rlog.write(f"[WARN] portfolio save failed: {e}")
+
+    def _load_portfolio(self):
+        if not os.path.exists(self._portfolio_path):
+            return
+        try:
+            with open(self._portfolio_path, encoding="utf-8") as f:
+                d = json.load(f)
+            self.peak_equity = float(d.get("peak_equity", self.peak_equity))
+            if d.get("day") == self.day:
+                self.day_start_equity = float(d.get("day_start_equity", self.day_start_equity))
+            self.re.cooldown.load(d.get("cooldown", {}))
+            for k, v in (d.get("managed") or {}).items():
+                try:
+                    self.managed[int(k)] = ManagedPosition(**v)
+                except Exception:
+                    pass
+            self.rlog.write(f"[STATE] restored peak ${self.peak_equity:.2f}, "
+                            f"{len(self.managed)} managed, cooldowns loaded")
+        except Exception as e:
+            self.rlog.write(f"[WARN] portfolio load failed: {e}")
+
+    def _rebuild_managed(self):
+        """After a restart, adopt any of OUR live positions we aren't already
+        tracking, so they keep being trailed/managed instead of going zombie."""
+        for p in self.executor.open_positions():
+            if p.ticket in self.managed:
+                continue
+            risk = abs(p.price_open - p.sl) if p.sl else 0.0
+            ctx = self.symbols.get(p.symbol)
+            cl = ctx.cluster if ctx else clusters.cluster_of(p.symbol)
+            self.managed[p.ticket] = ManagedPosition(
+                ticket=p.ticket, symbol=p.symbol, direction=p.direction,
+                entry=p.price_open, risk=risk or 1e-9, cur_sl=p.sl,
+                cluster=cl, peak_price=p.price_open,
+                opened_at=dt.datetime.utcnow().isoformat(timespec="seconds"))
+            self.rlog.write(f"[ADOPT] #{p.ticket} {p.symbol} {p.direction} resumed after restart")
+        self._save_portfolio()
+
+    # --------------------------------------------------------------- core #
     def _roll_day(self):
         today = dt.date.today().isoformat()
         if today != self.day:
             acc = self.executor.account()
             self.day = today
-            self.day_start_balance = acc.balance if acc else self.day_start_balance
+            self.day_start_equity = acc.equity if acc else self.day_start_equity
             self.halted = False
-            if self._cfg_offset is None:        # re-detect for DST changes
+            self.halt_reason = ""
+            if self._cfg_offset is None:
                 self.utc_offset = self._detect_offset()
-            self.rlog.write(f"[DAY] new session {today}; day-start "
-                            f"${self.day_start_balance:.2f}; UTC offset {self.utc_offset:+d}h")
+            self.rlog.write(f"[DAY] new session {today}; day-start equity "
+                            f"${self.day_start_equity:.2f}; peak ${self.peak_equity:.2f}")
+            self._save_portfolio()
 
-    def _safety_ok(self) -> bool:
-        acc = self.executor.account()
-        if not acc:
-            return False
-        if acc.equity <= self.start_balance * (self.floor_pct / 100.0):
-            if not self.halted:
-                self.notify(f"⛔ <b>CAPITAL FLOOR</b> — equity ${acc.equity:.2f} ≤ "
-                            f"{self.floor_pct:.0f}% of start ${self.start_balance:.2f}. "
-                            f"All new trades halted.")
-                self.rlog.write("[HALT] balance floor hit")
+    def _open_risks(self) -> List[RE.OpenRisk]:
+        return [RE.OpenRisk(p.cluster, p.risk_usd) for p in self.managed.values()]
+
+    def _emergency_check(self, acc) -> bool:
+        """Layer 5. Returns True if trading is halted. Existing trades keep being
+        managed (so they stay protected); only NEW entries stop."""
+        halt, why = self.re.emergency(
+            equity=(acc.equity if acc else 0.0),
+            day_start_equity=self.day_start_equity,
+            broker_ok=acc is not None, exec_failure=False)
+        if halt and not self.halted:
             self.halted = True
-        day_loss = acc.equity - self.day_start_balance
-        if day_loss <= -self.day_start_balance * (self.daily_loss_pct / 100.0):
-            if not self.halted:
-                self.notify(f"⛔ <b>DAILY LOSS HALT</b> — down ${-day_loss:.2f} "
-                            f"({self.daily_loss_pct:.0f}% of day-start). Stopping for today.")
-                self.rlog.write("[HALT] daily loss halt")
-            self.halted = True
-        return not self.halted
+            self.halt_reason = why
+            self.notify(f"⛔ <b>EMERGENCY BREAKER</b> — {why}. New entries stopped; "
+                        f"open trades stay managed.")
+            self.rlog.write(f"[EMERGENCY] {why} — new entries halted")
+        return self.halted
+
+    def _manage_all(self):
+        """Advance every open trade one tick: MFE/MAE, breakeven, trail, reversal."""
+        for ticket, pos in list(self.managed.items()):
+            ctx = self.symbols.get(pos.symbol)
+            price = self._price(pos.symbol, pos.direction)
+            if price is None:
+                continue
+            regime = ctx.engine.last_regime if ctx else ""
+            digits = ctx.digits if ctx else 5
+            self.pm.manage(pos, price=price, regime=regime, digits=digits)
+        self._save_portfolio()
 
     def _reconcile(self):
-        """Detect tracked positions that have closed (SL/TP) and alert with P&L."""
+        """Detect closed positions, write back outcome + MFE/MAE, feed the cooldown
+        book, and refresh the high-water mark."""
         live = {p.ticket for p in self.executor.open_positions()}
-        for ticket in list(self.tracked):
+        for ticket in list(self.managed):
             if ticket in live:
                 continue
-            ref = self.tracked.pop(ticket)
+            pos = self.managed.pop(ticket)
             profit = self._closed_profit(ticket)
-            emoji = "✅" if (profit or 0) >= 0 else "🔻"
-            self.notify(f"{emoji} <b>Closed {ref.symbol} {ref.direction}</b> "
-                        f"({ref.lot} lot) — P&L <b>${profit:+.2f}</b>")
-            self.rlog.write(f"[CLOSED] #{ticket} {ref.symbol} {ref.direction} "
-                            f"P&L ${profit:+.2f}")
+            won = (profit or 0) >= 0
+            # realized R is EXACT: $ P&L over the $ risked at entry (not an estimate)
+            result_r = (profit / pos.risk_usd) if pos.risk_usd else 0.0
+            exit_reason = self._exit_reason(ticket)
+            if pos.sid:
+                try:
+                    self.journal.record_outcome(
+                        pos.sid, status=("WIN" if won else "LOSS"),
+                        result_r=round(result_r, 2), result_usd=round(profit, 2),
+                        mfe_r=round(pos.mfe_r, 2), mae_r=round(pos.mae_r, 2),
+                        exit_reason=exit_reason)
+                except Exception:
+                    pass
+            ctx = self.symbols.get(pos.symbol)
+            if ctx and pos.setup:
+                self.re.cooldown.record(pos.setup, pos.symbol, won=won)
+            emoji = "✅" if won else "\U0001f53b"
+            self.notify(f"{emoji} <b>Closed {pos.symbol} {pos.direction}</b> "
+                        f"P&L <b>${profit:+.2f}</b> · MFE {pos.mfe_r:.2f}R MAE {pos.mae_r:.2f}R")
+            self.rlog.write(f"[CLOSED] #{ticket} {pos.symbol} {pos.direction} "
+                            f"P&L ${profit:+.2f} MFE {pos.mfe_r:.2f}R MAE {pos.mae_r:.2f}R "
+                            f"via {exit_reason}")
+        acc = self.executor.account()
+        if acc:
+            self.peak_equity = max(self.peak_equity, acc.equity)
+        self._save_portfolio()
 
     def _closed_profit(self, ticket: int) -> float:
         try:
@@ -334,34 +475,78 @@ class MultiTrader:
         except Exception:
             return 0.0
 
+    def _exit_reason(self, ticket: int) -> str:
+        try:
+            deals = mt5.history_deals_get(position=ticket) or []
+            for d in reversed(deals):
+                cm = (getattr(d, "comment", "") or "").lower()
+                if "sl" in cm or "stop" in cm:
+                    return "SL/trail"
+                if "tp" in cm:
+                    return "TP"
+            return "closed"
+        except Exception:
+            return "closed"
+
     def _scan(self, ctx: SymbolCtx):
-        df = self._bars(ctx.symbol)
+        df = self._bars(ctx.symbol, ctx.tf)
         if df is None or len(df) < 2:
             return
         newbar = df.index[-1]
         if ctx.last_bar == newbar:
-            return                       # this closed bar already judged
+            return
+        if not ctx.primed:
+            ctx.last_bar = newbar
+            ctx.primed = True
+            self.rlog.write(f"[PRIME] {ctx.symbol} {ctx.tf}: synced to {newbar} — "
+                            f"waiting for next close")
+            return
         ctx.last_bar = newbar
         spread = self._spread(ctx.symbol)
         sig, reject = ctx.engine.evaluate_latest(df, spread_usd=spread)
         if sig is None:
             return
-        if not self._safety_ok():
-            self.rlog.write(f"[{ctx.symbol}] signal withheld — safety halt active")
-            return
-        self._take(ctx, sig, df.index[-1], spread)
 
-    def _take(self, ctx: SymbolCtx, sig, bar_time, spread):
-        sl_dist = abs(sig.entry - sig.stop_loss)      # strategy's stop DISTANCE
+        is_long = sig.direction.value == "BUY"
+        # --- Layer-0 entry gates: regime + cooldown ----------------------- #
+        ok, why = regime_gate.allowed(sig.setup, sig.regime, is_long)
+        if not ok:
+            self.rlog.write(f"[{ctx.symbol}] {sig.setup} {sig.direction.value} GATED: {why}")
+            return
+        blocked, why = self.re.cooldown.blocked(sig.setup, ctx.symbol)
+        if blocked:
+            self.rlog.write(f"[{ctx.symbol}] {sig.setup} {why}")
+            return
+
+        # --- Layer 5: emergency breaker ----------------------------------- #
+        acc = self.executor.account()
+        if self._emergency_check(acc):
+            return
+        self._take(ctx, sig, df.index[-1])
+
+    def _take(self, ctx: SymbolCtx, sig, bar_time):
+        acc = self.executor.account()
+        if not acc:
+            return
+        sl_dist = abs(sig.entry - sig.stop_loss)
+        # --- Layers 1+2+3+1b: adaptive size under heat/cluster/drawdown ---- #
+        dec = self.re.size(equity=acc.equity, peak_equity=self.peak_equity,
+                           cluster=ctx.cluster, open_risks=self._open_risks())
+        if not dec.ok:
+            self.rlog.write(f"[{ctx.symbol}] {sig.setup} {sig.direction.value} "
+                            f"SIZE-REJECT: {dec.reason}")
+            return
+
         res = self.executor.place(
-            symbol=ctx.symbol, direction=sig.direction.value,
-            sl_dist=sl_dist, rr=sig.reward_risk, ref_entry=sig.entry,
-            balance=self.executor.account().balance, risk_pct=self.risk_pct,
-            comment=f"{self.tf}:{sig.setup}")
+            symbol=ctx.symbol, direction=sig.direction.value, sl_dist=sl_dist,
+            rr=sig.reward_risk, balance=acc.balance, risk_pct=0.0,
+            target_risk_usd=dec.target_risk_usd, place_tp=self.place_tp,
+            ref_entry=sig.entry, comment=f"{ctx.tf}:{sig.setup}")
         if not res.ok:
             self.rlog.write(f"[{ctx.symbol}] {sig.direction.value} {sig.setup} "
                             f"REJECTED: {res.reason}")
             return
+
         sid = self.journal.add_signal(
             bar_time=bar_time, symbol=ctx.symbol, direction=sig.direction.value,
             entry=res.entry, stop_loss=res.sl, take_profit=res.tp,
@@ -369,53 +554,104 @@ class MultiTrader:
             tp_pips=abs(res.tp - res.entry) / ctx.point,
             reward_risk=sig.reward_risk, confidence=sig.confidence, regime=sig.regime,
             lot=res.lot, dollar_risk=res.risk_usd, dollar_reward=res.risk_usd * sig.reward_risk,
-            ladder_level=0, balance_at=self.executor.account().balance,
-            reasoning=" | ".join(sig.reasoning), setup=f"{self.tf}:{sig.setup}")
-        tag = "🟡 DRY-RUN" if res.dry_run else "🟢 LIVE"
-        self.notify(
-            f"{tag} <b>{ctx.symbol} {sig.direction.value}</b> · {sig.setup}\n"
-            f"Entry <b>{res.entry}</b>  SL <b>{res.sl}</b>  TP <b>{res.tp}</b>\n"
-            f"Lot {res.lot}  risk ${res.risk_usd:.2f} ({res.risk_pct:.1f}%)  RR 1:{sig.reward_risk}\n"
-            f"{sig.session} · {sig.regime} · conf {sig.confidence}/100  (#{sid})")
-        self.rlog.write(f"[{tag}] {ctx.symbol} {sig.direction.value} {sig.setup} "
-                        f"entry={res.entry} sl={res.sl} tp={res.tp} "
-                        f"lot={res.lot} risk=${res.risk_usd:.2f}")
-        if not res.dry_run and res.ticket:
-            self.tracked[res.ticket] = TradeRef(res.ticket, ctx.symbol,
-                                                sig.direction.value, res.lot, res.entry)
+            ladder_level=0, balance_at=acc.balance,
+            reasoning=" | ".join(sig.reasoning), setup=f"{ctx.tf}:{sig.setup}",
+            ticket=res.ticket)
 
-    # -- signal edition (manual trading: one best signal at a time) --------- #
+        tag = "\U0001f7e1 DRY-RUN" if res.dry_run else "\U0001f7e2 LIVE"
+        self.notify(
+            f"{tag} <b>{ctx.symbol} {sig.direction.value}</b> · {sig.setup} ({ctx.tf})\n"
+            f"Entry <b>{res.entry}</b>  SL <b>{res.sl}</b>  (trailing, no fixed TP)\n"
+            f"Lot {res.lot}  risk ${res.risk_usd:.2f}  {dec.reason}\n"
+            f"{sig.session} · {sig.regime} · conf {sig.confidence}/100  (#{sid})")
+        self.rlog.write(f"[{tag}] {ctx.symbol} {sig.direction.value} {sig.setup} {ctx.tf} "
+                        f"entry={res.entry} sl={res.sl} lot={res.lot} "
+                        f"risk=${res.risk_usd:.2f} | {dec.reason}")
+
+        if not res.dry_run and res.ticket:
+            self.managed[res.ticket] = ManagedPosition(
+                ticket=res.ticket, symbol=ctx.symbol, direction=sig.direction.value,
+                entry=res.entry, risk=abs(res.entry - res.sl) or sl_dist,
+                sid=sid, setup=sig.setup, cluster=ctx.cluster, risk_usd=res.risk_usd,
+                opened_at=dt.datetime.utcnow().isoformat(timespec="seconds"),
+                cur_sl=res.sl, peak_price=res.entry)
+            self._save_portfolio()
+
+    def _heartbeat(self, acc):
+        now = time.time()
+        if now - self._last_heartbeat < 60:
+            return
+        self._last_heartbeat = now
+        eq = acc.equity if acc else 0.0
+        heat = sum(p.risk_usd for p in self.managed.values())
+        heat_pct = (100 * heat / eq) if eq else 0.0
+        dds, ddp = self.re.dd_scale(eq, self.peak_equity)
+        flag = f" HALTED({self.halt_reason})" if self.halted else ""
+        self.rlog.write(f"[HEARTBEAT] eq ${eq:.2f} peak ${self.peak_equity:.2f} "
+                        f"DD {ddp:.1f}% (x{dds:.2f}) open {len(self.managed)} "
+                        f"heat {heat_pct:.1f}%{flag}")
+
+    # ----------------------------------------------------------------- run #
+    def run(self):
+        if self.mode == "signal":
+            return self._run_signal()
+        return self._run_auto()
+
+    def _run_auto(self):
+        acc = self.executor.account()
+        mode = "DRY-RUN (no orders)" if self.dry_run else "LIVE ORDERS"
+        self.rlog.write(
+            f"[BOOT] AUTO adaptive trader — {mode} — account {acc.login} "
+            f"({'demo' if acc.is_demo else 'REAL'}) equity ${acc.equity:.2f} — "
+            f"{len(self.symbols)} symbols — risk {self.re.cfg.base_risk_pct}% base, "
+            f"heat {self.re.cfg.portfolio_heat_pct}% — RUNNING")
+        while not self._stop:
+            try:
+                self._roll_day()
+                acc = self.executor.account()
+                self._reconcile()
+                self._manage_all()              # protect/trail open trades FIRST
+                if not self._emergency_check(acc):
+                    for ctx in self.symbols.values():
+                        self._scan(ctx)
+                self._heartbeat(acc)
+            except Exception as e:
+                self.rlog.write(f"[ERROR] loop: {e}")
+            time.sleep(self.poll)
+
+    # ------------------------------------------------- signal edition (kept) #
     @staticmethod
     def _winprob(sig) -> int:
-        """Rank for picking the single best signal = the engine's confidence score
-        (its win-probability proxy, built from setup tier + regime alignment).
-        Refine later with backtested per-setup win rates."""
         return int(sig.confidence)
 
     def _signal_cycle(self):
-        """Evaluate every symbol; if a signal is already live, just track it to
-        resolution (one at a time). Otherwise emit ONLY the single best signal."""
         if self._pending_sig:
             self._check_signal_outcome()
             if self._pending_sig:
-                return                       # still open — hold; one signal at a time
+                return
         fired = []
         for ctx in self.symbols.values():
-            df = self._bars(ctx.symbol)
+            df = self._bars(ctx.symbol, ctx.tf)
             if df is None or len(df) < 2:
                 continue
             newbar = df.index[-1]
             if ctx.last_bar == newbar:
                 continue
-            ctx.last_bar = newbar            # mark seen (best-of-cycle, no queue)
+            if not ctx.primed:
+                ctx.last_bar = newbar
+                ctx.primed = True
+                continue
+            ctx.last_bar = newbar
             sig, _ = ctx.engine.evaluate_latest(df, spread_usd=self._spread(ctx.symbol))
-            if sig is not None:
+            if sig is None:
+                continue
+            ok, _ = regime_gate.allowed(sig.setup, sig.regime, sig.direction.value == "BUY")
+            if ok:
                 fired.append((ctx, sig, newbar))
         if not fired:
             return
         ctx, sig, bar = max(fired, key=lambda x: self._winprob(x[1]))
-        others = len(fired) - 1
-        self._emit_signal(ctx, sig, bar, others)
+        self._emit_signal(ctx, sig, bar, len(fired) - 1)
 
     def _emit_signal(self, ctx, sig, bar, others: int):
         sid = self.journal.add_signal(
@@ -426,24 +662,19 @@ class MultiTrader:
             reward_risk=sig.reward_risk, confidence=sig.confidence, regime=sig.regime,
             lot=0.0, dollar_risk=0.0, dollar_reward=0.0, ladder_level=0,
             balance_at=0.0, reasoning=" | ".join(sig.reasoning),
-            setup=f"{self.tf}:{sig.setup}")
+            setup=f"{ctx.tf}:{sig.setup}")
         self._pending_sig = {"sid": sid, "symbol": ctx.symbol,
                              "dir": sig.direction.value, "sl": sig.stop_loss,
                              "tp": sig.take_profit, "digits": ctx.digits,
                              "rr": sig.reward_risk}
         pick = f"  (best of {others + 1})" if others else ""
         self.notify(
-            f"📡 <b>SIGNAL #{sid} — {ctx.symbol} {sig.direction.value}</b>{pick}\n"
+            f"\U0001f4e1 <b>SIGNAL #{sid} — {ctx.symbol} {sig.direction.value}</b>{pick}\n"
             f"Entry <b>{sig.entry}</b>  SL <b>{sig.stop_loss}</b>  TP <b>{sig.take_profit}</b>\n"
-            f"RR 1:{sig.reward_risk} · {sig.session} · {sig.regime} · conf {sig.confidence}/100\n"
-            f"<i>Trade this manually. Next signal comes after this one resolves.</i>")
-        self.rlog.write(f"[SIGNAL] #{sid} {ctx.symbol} {sig.direction.value} {sig.setup} "
-                        f"entry={sig.entry} sl={sig.stop_loss} tp={sig.take_profit} "
-                        f"conf={sig.confidence} (best of {others + 1})")
+            f"RR 1:{sig.reward_risk} · {sig.session} · {sig.regime} · conf {sig.confidence}/100")
+        self.rlog.write(f"[SIGNAL] #{sid} {ctx.symbol} {sig.direction.value} {sig.setup}")
 
     def _check_signal_outcome(self):
-        """Resolve the pending signal by live price: TP or SL touched -> notify and
-        free the slot for the next best signal."""
         p = self._pending_sig
         tick = mt5.symbol_info_tick(p["symbol"])
         if tick is None:
@@ -453,50 +684,23 @@ class MultiTrader:
         loss = (price <= p["sl"]) if p["dir"] == "BUY" else (price >= p["sl"])
         if not (win or loss):
             return
-        status, mark = ("WIN", "✅") if win else ("LOSS", "🔻")
+        status, mark = ("WIN", "✅") if win else ("LOSS", "\U0001f53b")
         try:
-            self.journal.set_outcome(p["sid"], status,
-                                     p.get("rr", 1.0) if win else -1.0, 0.0)
+            self.journal.record_outcome(p["sid"], status=status,
+                                        result_r=(p.get("rr", 1.0) if win else -1.0),
+                                        result_usd=0.0)
         except Exception:
             pass
-        self.notify(f"{mark} <b>SIGNAL #{p['sid']} {p['symbol']} {status}</b> "
-                    f"(price {round(price, p['digits'])}). Watching for the next setup.")
+        self.notify(f"{mark} <b>SIGNAL #{p['sid']} {p['symbol']} {status}</b>")
         self.rlog.write(f"[RESULT] #{p['sid']} {p['symbol']} {status} @ {price}")
         self._pending_sig = None
 
-    def run(self):
-        if self.mode == "signal":
-            return self._run_signal()
-        return self._run_auto()
-
-    def _run_auto(self):
-        """Autonomous auto-trader. No Telegram, no remote control: launching starts
-        trading, closing the window stops it. Everything goes to the run log."""
-        acc = self.executor.account()
-        mode = "DRY-RUN (no orders sent)" if self.dry_run else "LIVE ORDERS"
-        self.rlog.write(f"[BOOT] AUTO {self.tf} trader — {mode} — "
-                        f"account {acc.login} ({'demo' if acc.is_demo else 'REAL'}) "
-                        f"${acc.balance:.2f} — symbols: {', '.join(self.symbols)} — RUNNING")
-        while not self._stop:
-            try:
-                self._roll_day()
-                self._reconcile()
-                for ctx in self.symbols.values():
-                    self._scan(ctx)
-            except Exception as e:
-                self.rlog.write(f"[ERROR] loop: {e}")
-            time.sleep(self.poll)
-
     def _run_signal(self):
-        """Telegram signal edition: no orders, no command polling (so it shares the
-        bot token with the auto-trader). Emits one best signal at a time."""
         acc = self.executor.account()
-        self.rlog.write(f"[BOOT] SIGNAL edition {self.tf} — account {acc.login} "
-                        f"({'demo' if acc.is_demo else 'REAL'}) — "
+        self.rlog.write(f"[BOOT] SIGNAL edition — account {acc.login} — "
                         f"symbols: {', '.join(self.symbols)}")
-        self.notify(f"📡 <b>Goldex signal edition {self.tf}</b> running — "
-                    f"{len(self.symbols)} symbols.\nYou'll get the single best setup at "
-                    f"a time to trade manually; the next comes after it resolves.")
+        self.notify(f"\U0001f4e1 <b>Goldex signal edition</b> running — "
+                    f"{len(self.symbols)} symbols.")
         while not self._stop:
             try:
                 self._roll_day()
@@ -507,16 +711,13 @@ class MultiTrader:
 
 
 def load_config() -> dict:
-    """Load bot/config.json, falling back to bot/config.example.json on a fresh
-    clone (config.json is gitignored). The roster also defaults in code, so the
-    bot still runs even with a minimal config."""
     here = os.path.dirname(__file__)
     real = os.path.normpath(os.path.join(here, "..", "config.json"))
     example = os.path.normpath(os.path.join(here, "..", "config.example.json"))
     path = real if os.path.exists(real) else example
     with open(path) as f:
         cfg = json.load(f)
-    cfg.setdefault("multi_trader", {}).setdefault("roster", DEFAULT_ROSTER)
+    cfg.setdefault("multi_trader", {}).setdefault("book", DEFAULT_BOOK)
     return cfg
 
 
@@ -524,25 +725,23 @@ def main(argv=None):
     import sys
     argv = argv if argv is not None else sys.argv[1:]
     mode = "signal" if "--signal" in argv else "auto"
-    # signal edition never trades; auto-trader is dry-run unless --live.
     dry = True if mode == "signal" else ("--live" not in argv)
     t = MultiTrader(load_config(), dry_run=dry, mode=mode)
     if "--once" in argv:
-        # inspection pass: evaluate every symbol, print what WOULD fire, no orders
         acc = t.executor.account()
         print(f"account {acc.login} ({'demo' if acc.is_demo else 'REAL'}) "
-              f"${acc.balance:.2f} · open {acc.open_positions} · {len(t.symbols)} symbols")
+              f"${acc.equity:.2f} · {len(t.symbols)} symbols")
         for sym, ctx in t.symbols.items():
-            df = t._bars(sym)
+            df = t._bars(sym, ctx.tf)
             if df is None or len(df) < 2:
                 print(f"  {sym:11} no bars"); continue
             sig, reject = ctx.engine.evaluate_latest(df, spread_usd=t._spread(sym))
             if sig is None:
-                print(f"  {sym:11} {len(df)} bars d={ctx.digits} -> {reject}")
+                print(f"  {sym:11} {ctx.tf} {len(df)} bars -> {reject}")
             else:
-                print(f"  {sym:11} SIGNAL {sig.direction.value} {sig.setup} "
-                      f"entry={sig.entry} sl={sig.stop_loss} tp={sig.take_profit} "
-                      f"conf={sig.confidence}")
+                ok, why = regime_gate.allowed(sig.setup, sig.regime, sig.direction.value == "BUY")
+                print(f"  {sym:11} {ctx.tf} SIGNAL {sig.direction.value} {sig.setup} "
+                      f"{'OK' if ok else 'GATED:'+why}")
         return
     t.run()
 

@@ -1,5 +1,5 @@
 {
-  "_comment": "Copy this to config.json and fill in your own values. config.json is gitignored (it holds secrets). The auto-trader needs NO telegram; the signal edition uses telegram.bot_token + chat_id.",
+  "_comment": "Copy to config.json (gitignored) and fill secrets. The auto-trader needs NO telegram. Account balance is read LIVE from MT5 (broker-truth) — set whatever balance you like on the account and sizing adapts/compounds to it.",
   "telegram": {
     "bot_token": "",
     "chat_id": "",
@@ -8,40 +8,61 @@
   },
   "mt5": {
     "symbol": "GOLD.i#",
-    "timeframe": "M5",
+    "timeframe": "M30",
     "history_bars": 600,
     "login": 0,
     "password": "",
     "server": "",
     "contract_size": 100.0
   },
-  "journal": {
-    "db_file": "journal.db"
-  },
+  "journal": { "db_file": "journal.db" },
   "multi_trader": {
     "timeframe": "M30",
-    "poll_seconds": 30,
-    "history_bars": 500,
-    "risk_pct": 2.0,
+    "poll_seconds": 20,
+    "history_bars": 600,
     "min_confidence": 45,
-    "daily_loss_halt_pct": 10.0,
-    "balance_floor_pct": 45.0,
     "dry_run": true,
     "broker_utc_offset": null,
-    "envelope": { "max_open_positions": 3, "max_risk_pct": 6.0 },
-    "roster": {
-      "gold":   ["ema20_reclaim_scalp", "tick_volume_confirmation", "bos_continuation", "asian_range_breakout", "vwap_volume_continuation"],
-      "nas100": ["ny_open_momentum", "rsi_pullback_trend", "bos_continuation", "vwap_continuation", "fair_value_gap", "tick_volume_confirmation"],
-      "dow":    ["tick_volume_expansion", "vwap_volume_continuation", "asian_range_breakout", "trend_pullback", "tick_volume_confirmation"],
-      "sp500":  ["bos_continuation", "fair_value_gap", "asian_range_breakout", "ema20_reclaim_scalp"],
-      "dax":    ["bos_continuation", "vwap_continuation", "fair_value_gap", "asian_range_breakout"],
-      "gbpusd": ["range_reversal", "bos_continuation", "vwap_continuation"],
-      "eurusd": ["bos_continuation", "vwap_continuation", "range_reversal"],
-      "usdjpy": ["bos_continuation", "trend_pullback", "vwap_continuation"]
+
+    "_risk_comment": "5-layer adaptive risk. base_risk_pct compounds with equity. ONE hard stop = emergency breaker. No daily full-day halt, no position-count cap.",
+    "risk_engine": {
+      "base_risk_pct": 1.5,
+      "conviction_min": 1.0,
+      "conviction_max": 1.0,
+      "portfolio_heat_pct": 6.0,
+      "cluster_caps": { "indices": 2.5, "metals": 2.0, "fx_jpy": 2.0, "fx_eurgbp": 2.0, "fx_commodity": 2.0 },
+      "dd_ladder": [[0.0, 1.0], [3.0, 0.75], [5.0, 0.50], [8.0, 0.25]],
+      "min_risk_pct": 0.30,
+      "cooldown_losses": 3,
+      "cooldown_minutes": 360,
+      "emergency_daily_dd_pct": 10.0,
+      "emergency_spread_mult": 4.0
+    },
+
+    "_exits_comment": "Trailing owns the exit (no fixed TP): lock BE at +arm_r, trail trail_r behind the move, cut on a true regime reversal.",
+    "exits": {
+      "arm_r": 1.0,
+      "trail_r": 0.75,
+      "be_buffer_frac": 0.05,
+      "reversal_exit": true,
+      "place_tp": false
+    },
+
+    "_book_comment": "Behaviour-matched: momentum/breakout on indices+gold (M30; DOW/DAX H1), mean-reversion/fade on FX (H1; GBPUSD M30). Per-symbol timeframe. Regime is a HARD gate (regime_gate.py).",
+    "book": {
+      "gold":   { "tf": "M30", "setups": ["ema20_reclaim_scalp", "tick_volume_confirmation", "bos_continuation", "asian_range_breakout", "vwap_volume_continuation"] },
+      "nas100": { "tf": "M30", "setups": ["bos_continuation", "fair_value_gap", "vwap_volume_continuation", "tick_volume_confirmation", "asian_range_breakout"] },
+      "sp500":  { "tf": "M30", "setups": ["bos_continuation", "fair_value_gap", "asian_range_breakout", "ema20_reclaim_scalp"] },
+      "dow":    { "tf": "H1",  "setups": ["bos_continuation", "asian_range_breakout", "trend_pullback", "vwap_volume_continuation"] },
+      "dax":    { "tf": "H1",  "setups": ["bos_continuation", "fair_value_gap", "asian_range_breakout", "vwap_volume_continuation"] },
+      "usdjpy": { "tf": "H1",  "setups": ["vwap_reversion", "orb_failure", "range_reversal"] },
+      "eurusd": { "tf": "H1",  "setups": ["orb_failure", "range_reversal", "vwap_rejection_scalp"] },
+      "gbpusd": { "tf": "M30", "setups": ["range_reversal", "momentum_exhaustion_fade", "orb_failure"] },
+      "gbpjpy": { "tf": "H1",  "setups": ["asian_range_breakout", "round_number_reversal", "ny_reversal", "range_reversal"] },
+      "eurjpy": { "tf": "H1",  "setups": ["vwap_reversion", "deep_pullback_recovery"] },
+      "audusd": { "tf": "H1",  "setups": ["london_open_momentum", "range_reversal"] },
+      "usdcad": { "tf": "H1",  "setups": ["range_reversal", "orb_failure"] }
     }
   },
-  "log": {
-    "to_file": true,
-    "dir": "logs"
-  }
+  "log": { "to_file": true, "dir": "logs" }
 }

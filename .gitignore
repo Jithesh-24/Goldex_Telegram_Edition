@@ -19,6 +19,8 @@ bot/data/journal_export_*.csv
 bot/data/smoke_journal.db
 bot/data/journal_*.txt
 bot/data/logs/
+bot/data/portfolio_*.json
+bot/data/_archive*/
 
 # Broker-pulled datasets — reproducible via `python -m bot.pull_symbol`, kept out
 # of the repo to stay lean. The shipped XAUUSD sample is the exception.

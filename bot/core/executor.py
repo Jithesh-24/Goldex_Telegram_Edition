@@ -96,10 +96,15 @@ class Executor:
                        is_demo=(ai.trade_mode != 2),
                        open_positions=len(mt5.positions_get() or []))
 
+    def _own(self, raw) -> list:
+        """Keep only positions opened by THIS bot (our magic). A foreign EA or a
+        manual trade on the same terminal must never consume our envelope, nor be
+        managed/closed by us."""
+        return [p for p in (raw or []) if getattr(p, "magic", None) == self.magic]
+
     def open_positions(self) -> List[Position]:
-        raw = mt5.positions_get() or []
         out = []
-        for p in raw:
+        for p in self._own(mt5.positions_get()):
             out.append(Position(
                 ticket=p.ticket, symbol=p.symbol,
                 direction=("BUY" if p.type == mt5.POSITION_TYPE_BUY else "SELL"),
@@ -109,10 +114,30 @@ class Executor:
         return out
 
     def open_count(self) -> int:
-        return len(mt5.positions_get() or [])
+        return len(self._own(mt5.positions_get()))
 
     def has_position(self, symbol: str) -> bool:
-        return bool(mt5.positions_get(symbol=symbol))
+        return bool(self._own(mt5.positions_get(symbol=symbol)))
+
+    def modify_sl(self, ticket: int, new_sl: float, new_tp: Optional[float] = None) -> bool:
+        """Move a position's stop (and optionally TP). Used by the trailing manager.
+        Preserves the existing TP unless one is given. No-op-safe in dry-run."""
+        pos = self._own(mt5.positions_get(ticket=ticket))
+        if not pos:
+            return False
+        p = pos[0]
+        if self.dry_run:
+            return True                      # caller logs the intended move
+        request = {
+            "action": mt5.TRADE_ACTION_SLTP,
+            "symbol": p.symbol,
+            "position": ticket,
+            "sl": float(new_sl),
+            "tp": float(new_tp if new_tp is not None else p.tp),
+            "magic": self.magic,
+        }
+        out = mt5.order_send(request)
+        return out is not None and out.retcode == mt5.TRADE_RETCODE_DONE
 
     # -- sizing ------------------------------------------------------------- #
     def _filling(self, info):
@@ -140,9 +165,11 @@ class Executor:
         vmin = float(info.volume_min or step)
         vmax = float(info.volume_max or 100.0)
         raw = target_risk_usd / risk_per_lot
-        # round DOWN to a step so we never exceed target
-        lot = (int(raw / step)) * step if raw >= step else 0.0
-        lot = max(lot, 0.0)
+        # round to the NEAREST step so the lot actually matches the risk target
+        # (instead of always shrinking below it). place()'s max_risk_pct cap is the
+        # backstop that rejects anything genuinely oversized.
+        steps = max(1, round(raw / step))
+        lot = steps * step
         if lot < vmin:
             lot = vmin                       # cannot size below broker min
         lot = min(lot, vmax)
@@ -152,7 +179,8 @@ class Executor:
     # -- placement ---------------------------------------------------------- #
     def place(self, *, symbol: str, direction: str, sl_dist: float, rr: float,
               balance: float, risk_pct: float, ref_entry: Optional[float] = None,
-              max_slip_frac: float = 0.5, comment: str = "goldex") -> PlaceResult:
+              max_slip_frac: float = 0.5, comment: str = "goldex",
+              target_risk_usd: Optional[float] = None, place_tp: bool = True) -> PlaceResult:
         """Size and place a market order under the envelope. direction = BUY/SELL.
 
         SL/TP are anchored to the ACTUAL fill price (live ask/bid) using the
@@ -197,7 +225,9 @@ class Executor:
             sl = round(entry + sl_distance, dg)
             tp = round(entry - rr * sl_distance, dg)
 
-        target_risk = balance * (risk_pct / 100.0)
+        # the risk engine may pass an explicit $ budget (after heat/dd scaling);
+        # otherwise fall back to the flat % of balance.
+        target_risk = target_risk_usd if target_risk_usd is not None else balance * (risk_pct / 100.0)
         lot, risk_usd = self.lot_for_risk(info, sl_distance, target_risk)
         if not lot:
             return PlaceResult(False, "could not compute a valid lot", symbol=symbol)
@@ -224,7 +254,7 @@ class Executor:
             "type": mt5.ORDER_TYPE_BUY if direction == "BUY" else mt5.ORDER_TYPE_SELL,
             "price": entry,
             "sl": float(sl),
-            "tp": float(tp),
+            "tp": float(tp) if place_tp else 0.0,   # 0 = no broker TP; trailing manages the exit
             "deviation": self.deviation,
             "magic": self.magic,
             "comment": comment[:31],
@@ -244,9 +274,11 @@ class Executor:
         return res
 
     def close(self, ticket: int) -> bool:
-        pos = mt5.positions_get(ticket=ticket)
+        pos = self._own(mt5.positions_get(ticket=ticket))
         if not pos:
             return False
+        if self.dry_run:
+            return True
         p = pos[0]
         tick = mt5.symbol_info_tick(p.symbol)
         if tick is None:

@@ -50,8 +50,19 @@ class Journal:
                 result_r     REAL,
                 result_usd   REAL,
                 closed_at    TEXT,
-                note         TEXT
+                note         TEXT,
+                ticket       INTEGER,    -- MT5 position ticket (links to broker history)
+                mfe_r        REAL,       -- max favourable excursion, in R (give-back analysis)
+                mae_r        REAL,       -- max adverse excursion, in R
+                exit_reason  TEXT        -- SL/TP/TRAIL/BE/EXIT:<why>
             )""")
+        # migrate older DBs that predate the management columns (safe no-op if present)
+        for col, decl in (("ticket", "INTEGER"), ("mfe_r", "REAL"),
+                          ("mae_r", "REAL"), ("exit_reason", "TEXT")):
+            try:
+                c.execute(f"ALTER TABLE signals ADD COLUMN {col} {decl}")
+            except sqlite3.OperationalError:
+                pass  # column already exists
         c.execute("""
             CREATE TABLE IF NOT EXISTS notes (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -85,19 +96,32 @@ class Journal:
     def add_signal(self, *, bar_time, symbol, direction, entry, stop_loss,
                    take_profit, sl_pips, tp_pips, reward_risk, confidence,
                    regime, lot, dollar_risk, dollar_reward, ladder_level,
-                   balance_at, reasoning, setup="") -> int:
+                   balance_at, reasoning, setup="", ticket=0) -> int:
         c = self.conn.cursor()
         c.execute("""INSERT INTO signals (created_at, bar_time, symbol, direction,
             entry, stop_loss, take_profit, sl_pips, tp_pips, reward_risk,
             confidence, regime, setup, lot, dollar_risk, dollar_reward, ladder_level,
-            balance_at, reasoning)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            balance_at, reasoning, ticket)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (dt.datetime.utcnow().isoformat(timespec="seconds"), str(bar_time),
              symbol, direction, entry, stop_loss, take_profit, sl_pips, tp_pips,
              reward_risk, confidence, regime, setup, lot, dollar_risk, dollar_reward,
-             ladder_level, balance_at, reasoning))
+             ladder_level, balance_at, reasoning, int(ticket)))
         self.conn.commit()
         return int(c.lastrowid)
+
+    def record_outcome(self, signal_id: int, *, status: str, result_r: float,
+                       result_usd: float, mfe_r: float = None, mae_r: float = None,
+                       exit_reason: str = "") -> bool:
+        """Write-back the closed trade with its excursion stats. Fixes the audit
+        bug where auto-trades stayed PENDING forever and MFE/MAE were never kept."""
+        c = self.conn.cursor()
+        c.execute("""UPDATE signals SET status=?, result_r=?, result_usd=?,
+                     mfe_r=?, mae_r=?, exit_reason=?, closed_at=? WHERE id=?""",
+                  (status, result_r, result_usd, mfe_r, mae_r, exit_reason,
+                   dt.datetime.utcnow().isoformat(timespec="seconds"), signal_id))
+        self.conn.commit()
+        return c.rowcount > 0
 
     def log_decision(self, *, bar_time, reason: str, took: bool = False,
                      signal_id: Optional[int] = None, spread=None,
