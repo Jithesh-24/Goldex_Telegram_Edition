@@ -11,6 +11,7 @@ Thumbs.db
 
 # Bot secrets & runtime state (never commit)
 bot/config.json
+bot/config.conservative.json
 bot/.telegram_token
 bot/data/*.db
 bot/data/state.json

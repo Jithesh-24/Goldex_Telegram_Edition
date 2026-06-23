@@ -43,6 +43,7 @@ from .telegram_client import TelegramClient
 from .runlog import RunLog
 from . import clusters, regime_gate
 from . import risk_engine as RE
+from . import edge_table
 from .news import NewsFilter
 from .position_manager import PositionManager, ManagedPosition
 
@@ -119,7 +120,13 @@ class MultiTrader:
         self.dry_run = mc.get("dry_run", True) if dry_run is None else dry_run
 
         # ---- risk engine + exits config ---------------------------------- #
-        self.re = RE.RiskEngine(RE.config_from(mc.get("risk_engine", {})))
+        rcfg = mc.get("risk_engine", {})
+        self.re = RE.RiskEngine(RE.config_from(rcfg))
+        # edge_only: trade ONLY walk-forward-proven (setup x regime) buckets, sized
+        # by their conviction (edge_table). Unproven buckets are skipped. Set False
+        # to instead trade unproven buckets at base risk (conviction 1.0).
+        self.edge_only = bool(rcfg.get("edge_only", True))
+        self._edge_default = 0.0 if self.edge_only else 1.0
         ex_cfg = mc.get("exits", {})
         self.place_tp = bool(ex_cfg.get("place_tp", False))   # False = trailing owns exits
 
@@ -573,9 +580,16 @@ class MultiTrader:
         if not acc:
             return
         sl_dist = abs(sig.entry - sig.stop_loss)
+        # --- edge conviction: bet proportional to MEASURED edge ------------ #
+        conv = edge_table.conviction(sig.setup, sig.regime, default=self._edge_default)
+        if conv <= 0.0:
+            self.rlog.write(f"[{ctx.symbol}] {sig.setup} EDGE-SKIP "
+                            f"({sig.regime}: not a walk-forward-proven bucket)")
+            return
         # --- Layers 1+2+3+1b: adaptive size under heat/cluster/drawdown ---- #
         dec = self.re.size(equity=acc.equity, peak_equity=self.peak_equity,
-                           cluster=ctx.cluster, open_risks=self._open_risks())
+                           cluster=ctx.cluster, open_risks=self._open_risks(),
+                           conviction=conv)
         if not dec.ok:
             self.rlog.write(f"[{ctx.symbol}] {sig.setup} {sig.direction.value} "
                             f"SIZE-REJECT: {dec.reason}")
@@ -609,7 +623,7 @@ class MultiTrader:
             f"Lot {res.lot}  risk ${res.risk_usd:.2f}  {dec.reason}\n"
             f"{sig.session} · {sig.regime} · conf {sig.confidence}/100  (#{sid})")
         self.rlog.write(f"[{tag}] {ctx.symbol} {sig.direction.value} {sig.setup} {ctx.tf} "
-                        f"entry={res.entry} sl={res.sl} lot={res.lot} "
+                        f"conv {conv:g}x · entry={res.entry} sl={res.sl} lot={res.lot} "
                         f"risk=${res.risk_usd:.2f} | {dec.reason}")
 
         if not res.dry_run and res.ticket:
@@ -649,6 +663,11 @@ class MultiTrader:
             f"({'demo' if acc.is_demo else 'REAL'}) equity ${acc.equity:.2f} — "
             f"{len(self.symbols)} symbols — risk {self.re.cfg.base_risk_pct}% base, "
             f"heat {self.re.cfg.portfolio_heat_pct}% — RUNNING")
+        es = edge_table.summary()
+        self.rlog.write(f"[EDGE] conviction sizing {'ON (edge_only)' if self.edge_only else 'ON'} — "
+                        f"{es['buckets']} proven buckets ({es['press_3x']}x3, {es['solid_2x']}x2, "
+                        f"{es['base_1x']}x1); unproven -> "
+                        f"{'SKIP' if self.edge_only else 'base'}")
         link_down = False
         while not self._stop:
             try:
@@ -803,8 +822,10 @@ def main(argv=None):
                 print(f"  {sym:11} {ctx.tf} {len(df)} bars -> {reject}")
             else:
                 ok, why = regime_gate.allowed(sig.setup, sig.regime, sig.direction.value == "BUY")
-                print(f"  {sym:11} {ctx.tf} SIGNAL {sig.direction.value} {sig.setup} "
-                      f"{'OK' if ok else 'GATED:'+why}")
+                cv = edge_table.conviction(sig.setup, sig.regime, default=self._edge_default)
+                verdict = ("GATED:" + why if not ok
+                           else f"conv {cv:g}x" if cv > 0 else "EDGE-SKIP")
+                print(f"  {sym:11} {ctx.tf} {sig.direction.value} {sig.setup} {sig.regime} -> {verdict}")
         return
     t.run()
 

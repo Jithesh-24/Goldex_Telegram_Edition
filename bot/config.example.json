@@ -28,8 +28,9 @@
     "_risk_comment": "5-layer adaptive risk. base_risk_pct compounds with equity. ONE hard stop = emergency breaker. No daily full-day halt, no position-count cap.",
     "risk_engine": {
       "base_risk_pct": 1.5,
-      "conviction_min": 1.0,
-      "conviction_max": 1.0,
+      "edge_only": true,
+      "conviction_min": 0.5,
+      "conviction_max": 3.0,
       "portfolio_heat_pct": 6.0,
       "cluster_caps": { "indices": 2.5, "metals": 2.0, "fx_jpy": 2.0, "fx_eurgbp": 2.0, "fx_commodity": 2.0 },
       "dd_ladder": [[0.0, 1.0], [3.0, 0.75], [5.0, 0.50], [8.0, 0.25]],

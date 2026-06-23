@@ -3,7 +3,7 @@ import os, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 import datetime as dt
-from bot.core import clusters, regime_gate
+from bot.core import clusters, regime_gate, edge_table
 from bot.core.risk_engine import RiskEngine, RiskConfig, OpenRisk, config_from
 from bot.core import position_manager as pm
 from bot.core.position_manager import ManagedPosition
@@ -138,6 +138,24 @@ def test_reversal_exit():
     assert not pm.reversal_exit(p, "TRENDING_UP")[0]
     assert not pm.reversal_exit(p, "RANGING")[0]
     print("reversal_exit OK")
+
+
+def test_edge_table():
+    # proven buckets press; unproven skip (default 0) or base (default 1)
+    assert edge_table.conviction("trend_pullback", "TRENDING_UP") == 3.0
+    assert edge_table.conviction("fair_value_gap", "TRENDING_UP") == 2.0
+    assert edge_table.conviction("bos_continuation", "TRENDING_DOWN") == 1.0
+    # case-insensitive regime
+    assert edge_table.conviction("bos_continuation", "trending_up") == 3.0
+    # unproven bucket: 0 in edge_only, 1 if default given
+    assert edge_table.conviction("ny_reversal", "RANGING") == 0.0
+    assert edge_table.conviction("ny_reversal", "RANGING", default=1.0) == 1.0
+    assert edge_table.conviction("totally_new_setup", "TRENDING_UP") == 0.0
+    assert edge_table.is_proven("trend_pullback", "RANGING")
+    assert not edge_table.is_proven("ny_reversal", "RANGING")
+    s = edge_table.summary()
+    assert s["buckets"] == 30 and s["press_3x"] >= 15
+    print("edge_table OK")
 
 
 def test_config_from():
