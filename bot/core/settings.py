@@ -76,8 +76,8 @@ DEFAULT_CONFIG: dict = {
         #   then trail ~1xATR, no fixed TP (let winners run).
         {"tf": "M5", "enabled": True, "stops_mode": "structure_atr", "history_bars": 600,
          "manage": "fixed",
-         "setups": ["asian_range_breakout", "orb_london", "vwap_volume_continuation",
-                    "tick_volume_expansion", "tick_volume_confirmation"]},
+         "setups": ["tick_volume_confirmation", "asian_range_breakout",
+                    "tick_volume_expansion", "vwap_volume_continuation"]},
         {"tf": "M15", "enabled": True, "stops_mode": "strategy", "history_bars": 500,
          "manage": "be_trail",
          "setups": ["orb_london", "asian_range_breakout", "tick_volume_confirmation"]},
@@ -86,13 +86,14 @@ DEFAULT_CONFIG: dict = {
          "setups": ["ema20_reclaim_scalp", "tick_volume_confirmation", "bos_continuation"]},
         {"tf": "H1", "enabled": True, "stops_mode": "strategy", "history_bars": 500,
          "manage": "be",
-         "setups": ["rsi_pullback_trend", "vwap_rejection_scalp", "range_reversal",
+         "setups": ["vwap_rejection_scalp", "range_reversal", "rsi_pullback_trend",
                     "tick_volume_confirmation"]},
         {"tf": "H4", "enabled": True, "stops_mode": "strategy", "history_bars": 450,
          "manage": "be_trail",
          "setups": ["bos_continuation", "asian_range_breakout", "london_open_momentum",
-                    "vwap_volume_continuation", "fair_value_gap",
-                    "tick_volume_confirmation", "vwap_continuation"]},
+                    "vwap_volume_continuation", "fair_value_gap", "tick_volume_confirmation",
+                    "vwap_continuation", "trend_pullback", "mss_momentum",
+                    "ema20_reclaim_scalp", "ny_open_momentum", "rsi_pullback_trend"]},
     ],
     "stops": {
         # BALANCED STRUCTURE stops (not too wide, not too tight). The SL is
@@ -162,6 +163,11 @@ DEFAULT_CONFIG: dict = {
     # trade summary), plus a reminder of any signal still open/pending. Fires once
     # per UTC day at/after utc_hour (21:00 UTC = NY session close).
     "daily_report": {"enabled": True, "utc_hour": 21},
+    # Market open/closed awareness. A timeframe is treated as CLOSED/stale (and
+    # NOT traded) if its latest bar hasn't advanced in real time for longer than
+    # stale_bar_factor x the bar width (so weekends/holidays/feed-stalls are sat
+    # out), and any bar dated ahead of the broker's live clock is rejected.
+    "market": {"stale_bar_factor": 2.5},
     "log": {
         # Mirror the live terminal stream (candles, signals, connection/Telegram
         # status) into a daily file under data/logs/ for a persistent audit trail.

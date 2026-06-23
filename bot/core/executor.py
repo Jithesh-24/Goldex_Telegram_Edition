@@ -1,0 +1,247 @@
+"""
+Automated order executor for the multi-symbol M30 trader.
+
+This is the piece that turns Goldex from signal-only into an automated trader:
+it places REAL market orders on the connected MT5 terminal (a DEMO account while
+we validate), sizes them under a fixed safety envelope, and reads the live
+account so balance is always broker-truth for the account it trades.
+
+Design rules (deliberate):
+  * dry_run defaults to True — nothing is ever sent until the caller explicitly
+    arms it with dry_run=False. A misconfigured launch trades nothing.
+  * The envelope is enforced HERE, not trusted to callers: max concurrent
+    positions, a hard per-trade risk cap (reject oversize), and a one-position-
+    per-symbol rule. The daily-R halt and balance floor are checked by the app
+    before it ever calls place().
+  * On a small account you cannot size below the broker min lot, so risk per
+    trade is whatever the min lot implies. place() REJECTS a trade whose min-lot
+    risk exceeds max_risk_pct rather than silently over-risking.
+"""
+from __future__ import annotations
+
+import datetime as dt
+from dataclasses import dataclass
+from typing import Optional, List
+
+try:
+    import MetaTrader5 as mt5
+except Exception:  # pragma: no cover - MT5 only on the trading PC
+    mt5 = None
+
+
+@dataclass
+class Account:
+    login: int
+    balance: float
+    equity: float
+    currency: str
+    is_demo: bool
+    open_positions: int
+
+
+@dataclass
+class Position:
+    ticket: int
+    symbol: str
+    direction: str   # BUY / SELL
+    volume: float
+    price_open: float
+    sl: float
+    tp: float
+    profit: float
+    comment: str
+
+
+@dataclass
+class PlaceResult:
+    ok: bool
+    reason: str = ""
+    ticket: int = 0
+    symbol: str = ""
+    direction: str = ""
+    lot: float = 0.0
+    entry: float = 0.0
+    sl: float = 0.0
+    tp: float = 0.0
+    risk_usd: float = 0.0
+    risk_pct: float = 0.0
+    dry_run: bool = False
+
+
+# MT5 fill policy is symbol-dependent; we pick the first the symbol allows.
+_FILL_ORDER = ("FOK", "IOC", "RETURN")
+
+
+class Executor:
+    def __init__(self, *, magic: int = 990022, deviation_points: int = 30,
+                 max_open_positions: int = 3, max_risk_pct: float = 6.0,
+                 one_per_symbol: bool = True, dry_run: bool = True):
+        if mt5 is None:
+            raise RuntimeError("MetaTrader5 package not installed on this machine.")
+        self.magic = magic
+        self.deviation = deviation_points
+        self.max_open = max_open_positions
+        self.max_risk_pct = max_risk_pct
+        self.one_per_symbol = one_per_symbol
+        self.dry_run = dry_run
+
+    # -- account / positions ------------------------------------------------ #
+    def account(self) -> Optional[Account]:
+        ai = mt5.account_info()
+        if ai is None:
+            return None
+        # trade_mode: 0=demo, 1=contest, 2=real
+        return Account(login=ai.login, balance=float(ai.balance),
+                       equity=float(ai.equity), currency=ai.currency,
+                       is_demo=(ai.trade_mode != 2),
+                       open_positions=len(mt5.positions_get() or []))
+
+    def open_positions(self) -> List[Position]:
+        raw = mt5.positions_get() or []
+        out = []
+        for p in raw:
+            out.append(Position(
+                ticket=p.ticket, symbol=p.symbol,
+                direction=("BUY" if p.type == mt5.POSITION_TYPE_BUY else "SELL"),
+                volume=float(p.volume), price_open=float(p.price_open),
+                sl=float(p.sl), tp=float(p.tp), profit=float(p.profit),
+                comment=p.comment))
+        return out
+
+    def open_count(self) -> int:
+        return len(mt5.positions_get() or [])
+
+    def has_position(self, symbol: str) -> bool:
+        return bool(mt5.positions_get(symbol=symbol))
+
+    # -- sizing ------------------------------------------------------------- #
+    def _filling(self, info):
+        """Pick a fill policy the symbol actually permits (bitmask in filling_mode)."""
+        fm = getattr(info, "filling_mode", 0)
+        if fm & 1:   # SYMBOL_FILLING_FOK
+            return mt5.ORDER_FILLING_FOK
+        if fm & 2:   # SYMBOL_FILLING_IOC
+            return mt5.ORDER_FILLING_IOC
+        return mt5.ORDER_FILLING_RETURN
+
+    def lot_for_risk(self, info, sl_distance: float, target_risk_usd: float):
+        """Largest step-valid lot whose $ risk over `sl_distance` price units does
+        not exceed target_risk_usd, clamped to [min,max]. Returns (lot, risk_usd).
+        risk_usd is the ACTUAL risk at the returned lot (>= target only when the
+        min lot already exceeds target)."""
+        tick_val = float(getattr(info, "trade_tick_value", 0) or 0)
+        tick_sz = float(getattr(info, "trade_tick_size", 0) or 0)
+        if tick_val <= 0 or tick_sz <= 0 or sl_distance <= 0:
+            return None, 0.0
+        risk_per_lot = (sl_distance / tick_sz) * tick_val     # $ per 1.0 lot
+        if risk_per_lot <= 0:
+            return None, 0.0
+        step = float(info.volume_step or 0.01)
+        vmin = float(info.volume_min or step)
+        vmax = float(info.volume_max or 100.0)
+        raw = target_risk_usd / risk_per_lot
+        # round DOWN to a step so we never exceed target
+        lot = (int(raw / step)) * step if raw >= step else 0.0
+        lot = max(lot, 0.0)
+        if lot < vmin:
+            lot = vmin                       # cannot size below broker min
+        lot = min(lot, vmax)
+        lot = round(lot, 2)
+        return lot, lot * risk_per_lot
+
+    # -- placement ---------------------------------------------------------- #
+    def place(self, *, symbol: str, direction: str, sl: float, tp: float,
+              balance: float, risk_pct: float, comment: str = "goldex") -> PlaceResult:
+        """Size and place a market order under the envelope. direction = BUY/SELL.
+        Entry is the live ask(BUY)/bid(SELL). SL/TP are absolute prices."""
+        direction = direction.upper()
+        # --- envelope: concurrency + per-symbol dedup ---------------------- #
+        if self.open_count() >= self.max_open:
+            return PlaceResult(False, f"max_open_positions {self.max_open} reached",
+                               symbol=symbol, direction=direction)
+        if self.one_per_symbol and self.has_position(symbol):
+            return PlaceResult(False, f"already holding {symbol}",
+                               symbol=symbol, direction=direction)
+
+        if not mt5.symbol_select(symbol, True):
+            return PlaceResult(False, f"cannot select {symbol}", symbol=symbol)
+        info = mt5.symbol_info(symbol)
+        tick = mt5.symbol_info_tick(symbol)
+        if info is None or tick is None:
+            return PlaceResult(False, f"no quote for {symbol}", symbol=symbol)
+
+        entry = float(tick.ask if direction == "BUY" else tick.bid)
+        sl_distance = abs(entry - sl)
+        if sl_distance <= 0:
+            return PlaceResult(False, "non-positive stop distance", symbol=symbol)
+
+        target_risk = balance * (risk_pct / 100.0)
+        lot, risk_usd = self.lot_for_risk(info, sl_distance, target_risk)
+        if not lot:
+            return PlaceResult(False, "could not compute a valid lot", symbol=symbol)
+
+        risk_pct_actual = 100.0 * risk_usd / balance if balance else 999.0
+        if risk_pct_actual > self.max_risk_pct:
+            # min lot already over the hard cap — refuse rather than over-risk
+            return PlaceResult(False,
+                f"min-lot risk {risk_pct_actual:.1f}% > cap {self.max_risk_pct:.0f}%",
+                symbol=symbol, direction=direction, lot=lot,
+                risk_usd=risk_usd, risk_pct=risk_pct_actual)
+
+        res = PlaceResult(True, "dry-run (not sent)" if self.dry_run else "ok",
+                          symbol=symbol, direction=direction, lot=lot, entry=entry,
+                          sl=sl, tp=tp, risk_usd=risk_usd, risk_pct=risk_pct_actual,
+                          dry_run=self.dry_run)
+        if self.dry_run:
+            return res
+
+        request = {
+            "action": mt5.TRADE_ACTION_DEAL,
+            "symbol": symbol,
+            "volume": lot,
+            "type": mt5.ORDER_TYPE_BUY if direction == "BUY" else mt5.ORDER_TYPE_SELL,
+            "price": entry,
+            "sl": float(sl),
+            "tp": float(tp),
+            "deviation": self.deviation,
+            "magic": self.magic,
+            "comment": comment[:31],
+            "type_time": mt5.ORDER_TIME_GTC,
+            "type_filling": self._filling(info),
+        }
+        out = mt5.order_send(request)
+        if out is None:
+            res.ok = False; res.reason = f"order_send None: {mt5.last_error()}"
+            return res
+        if out.retcode != mt5.TRADE_RETCODE_DONE:
+            res.ok = False
+            res.reason = f"retcode {out.retcode}: {getattr(out, 'comment', '')}"
+            return res
+        res.ticket = int(out.order)
+        res.entry = float(out.price or entry)
+        return res
+
+    def close(self, ticket: int) -> bool:
+        pos = mt5.positions_get(ticket=ticket)
+        if not pos:
+            return False
+        p = pos[0]
+        tick = mt5.symbol_info_tick(p.symbol)
+        if tick is None:
+            return False
+        is_buy = p.type == mt5.POSITION_TYPE_BUY
+        request = {
+            "action": mt5.TRADE_ACTION_DEAL,
+            "symbol": p.symbol,
+            "volume": p.volume,
+            "type": mt5.ORDER_TYPE_SELL if is_buy else mt5.ORDER_TYPE_BUY,
+            "position": ticket,
+            "price": tick.bid if is_buy else tick.ask,
+            "deviation": self.deviation,
+            "magic": self.magic,
+            "comment": "goldex-close",
+            "type_time": mt5.ORDER_TIME_GTC,
+            "type_filling": self._filling(mt5.symbol_info(p.symbol)),
+        }
+        out = mt5.order_send(request)
+        return out is not None and out.retcode == mt5.TRADE_RETCODE_DONE

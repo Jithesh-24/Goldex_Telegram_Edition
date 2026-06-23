@@ -1,0 +1,47 @@
+{
+  "_comment": "Copy this to config.json and fill in your own values. config.json is gitignored (it holds secrets). The auto-trader needs NO telegram; the signal edition uses telegram.bot_token + chat_id.",
+  "telegram": {
+    "bot_token": "",
+    "chat_id": "",
+    "poll_timeout": 30,
+    "proxy": ""
+  },
+  "mt5": {
+    "symbol": "GOLD.i#",
+    "timeframe": "M5",
+    "history_bars": 600,
+    "login": 0,
+    "password": "",
+    "server": "",
+    "contract_size": 100.0
+  },
+  "journal": {
+    "db_file": "journal.db"
+  },
+  "multi_trader": {
+    "timeframe": "M30",
+    "poll_seconds": 30,
+    "history_bars": 500,
+    "risk_pct": 2.0,
+    "min_confidence": 45,
+    "daily_loss_halt_pct": 10.0,
+    "balance_floor_pct": 45.0,
+    "dry_run": true,
+    "broker_utc_offset": null,
+    "envelope": { "max_open_positions": 3, "max_risk_pct": 6.0 },
+    "roster": {
+      "gold":   ["ema20_reclaim_scalp", "tick_volume_confirmation", "bos_continuation", "asian_range_breakout", "vwap_volume_continuation"],
+      "nas100": ["ny_open_momentum", "rsi_pullback_trend", "bos_continuation", "vwap_continuation", "fair_value_gap", "tick_volume_confirmation"],
+      "dow":    ["tick_volume_expansion", "vwap_volume_continuation", "asian_range_breakout", "trend_pullback", "tick_volume_confirmation"],
+      "sp500":  ["bos_continuation", "fair_value_gap", "asian_range_breakout", "ema20_reclaim_scalp"],
+      "dax":    ["bos_continuation", "vwap_continuation", "fair_value_gap", "asian_range_breakout"],
+      "gbpusd": ["range_reversal", "bos_continuation", "vwap_continuation"],
+      "eurusd": ["bos_continuation", "vwap_continuation", "range_reversal"],
+      "usdjpy": ["bos_continuation", "trend_pullback", "vwap_continuation"]
+    }
+  },
+  "log": {
+    "to_file": true,
+    "dir": "logs"
+  }
+}

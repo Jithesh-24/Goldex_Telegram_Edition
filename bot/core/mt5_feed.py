@@ -116,6 +116,15 @@ class MT5Feed:
             return None
         return round(float(tick.ask - tick.bid), 3)
 
+    def server_time(self) -> Optional[dt.datetime]:
+        """The broker's latest tick time, in the SAME naive broker clock the bar
+        index uses (so it can be compared directly to a bar timestamp). Used to
+        detect future/corrupt bars. None if the terminal isn't answering."""
+        tick = mt5.symbol_info_tick(self.symbol)
+        if tick is None or not getattr(tick, "time", 0):
+            return None
+        return dt.datetime.utcfromtimestamp(int(tick.time))
+
     def quote(self) -> Tuple[Optional[float], Optional[float]]:
         tick = mt5.symbol_info_tick(self.symbol)
         if tick is None:

@@ -39,7 +39,8 @@ class GoldexApp:
                             if e["tf"] == "M5"), self.tf_engines[0]["engine"])
         self._last_bar_seen: dict = {}   # last closed-bar time evaluated, per timeframe
         self._tf_warned: dict = {}       # one-time "this TF's feed is unavailable" notices
-        self._h1_trend = 0               # cached H1 EMA trend (+1/-1) for confluence tags
+        self._bar_seen_at: dict = {}     # tf -> (latest_bar_time, wall-clock first seen)
+        self._market_state = "?"         # OPEN / CLOSED — surfaced in /status
         self.feed = MT5Feed(
             symbol=self.cfg["mt5"]["symbol"], timeframe=self.cfg["mt5"]["timeframe"],
             login=self.cfg["mt5"].get("login", 0),
@@ -58,6 +59,7 @@ class GoldexApp:
         self._mt5_down = False           # tracks connection-lost state (no spam)
         self._tg_down = False            # tracks Telegram reachability (no spam)
         self._last_console_bar = None    # last M5 bar printed to the terminal
+        self._adverse_warned_id = None   # open-trade id already warned as "market turned"
 
     # -- helpers ------------------------------------------------------------ #
     def _save(self):
@@ -110,15 +112,29 @@ class GoldexApp:
         out.sort(key=lambda e: rank.get(e["tf"], 0), reverse=True)
         return out
 
-    @staticmethod
-    def _trend_of(df) -> int:
-        """Cheap EMA50-vs-EMA200 trend (+1 up / -1 down / 0 unknown) on a bar df."""
-        try:
-            e50 = df["close"].ewm(span=50, adjust=False).mean().iloc[-1]
-            e200 = df["close"].ewm(span=200, adjust=False).mean().iloc[-1]
-            return 1 if e50 > e200 else -1
-        except Exception:
-            return 0
+    def _bar_status(self, tf, newbar, step, server_t, now_wall):
+        """Decide whether a timeframe's latest CLOSED bar is tradeable RIGHT NOW.
+        Returns 'ok', 'future' (corrupt: bar dated ahead of the broker clock), or
+        'stale' (no new bar has formed in real time -> market closed/halted).
+
+        Two independent checks, because they catch different failures:
+          * future : broker handed a bar timestamped after its own live tick
+                     (the 06-24 garbage bars seen at the weekend reopen).
+          * stale  : the latest bar stopped advancing in REAL wall-clock time
+                     (weekend / holiday / feed stall) — clock-offset-agnostic.
+        """
+        factor = float(self.cfg.get("market", {}).get("stale_bar_factor", 2.5))
+        if server_t is not None and newbar > server_t + 2 * step:
+            return "future"
+        prev = self._bar_seen_at.get(tf)
+        if prev is None or prev[0] != newbar:
+            self._bar_seen_at[tf] = (newbar, now_wall)
+            first_seen = now_wall
+        else:
+            first_seen = prev[1]
+        if (now_wall - first_seen).total_seconds() > factor * step.total_seconds():
+            return "stale"
+        return "ok"
 
     def _tf_bars(self, tf: str, history: int):
         """Closed bars for a timeframe, isolating feed errors so one timeframe can
@@ -190,7 +206,7 @@ class GoldexApp:
             time.sleep(period)
 
     def _emit_signal(self, sig, tf, last_bar, bar_close, spread, today, plan,
-                     manage="fixed", htf_aligned=None):
+                     manage="fixed"):
         """Journal, count and render ONE signal (tagged with its timeframe) using a
         pre-computed lot plan. Must be called while holding self.lock. Returns
         (signal_id, telegram_card)."""
@@ -212,11 +228,62 @@ class GoldexApp:
             signal_id=sid, signal=sig, lot_plan=plan, ladder_ref=lref,
             balance=self.state.balance, trades_today=self.state.trades_today - 1,
             max_trades=self.cfg["trading"]["max_trades_per_day"], spread_usd=spread,
-            bar_close=bar_close, timeframe=tf, manage=manage, htf_aligned=htf_aligned)
+            bar_close=bar_close, timeframe=tf, manage=manage)
         self.rlog.write(formatter.signal_console(
             signal_id=sid, signal=sig, lot_plan=plan, spread_usd=spread,
             bar_close=bar_close, timeframe=tf))
         return sid, card
+
+    # timeframe ranking (minutes) — a faster TF turning against a slower-TF trade
+    # is just noise; only same-or-higher TF flips matter for an open position.
+    _TF_MIN = {"M1": 1, "M5": 5, "M15": 15, "M30": 30, "H1": 60, "H4": 240, "D1": 1440}
+
+    def _watch_open_trade(self, holding, *, regime, opposing, tf, bar_close):
+        """One position is open. We never open a second (one-position rule), but if
+        the market turns against the open trade — on the trade's OWN timeframe or a
+        higher one — we push ONE management heads-up. This is not a tradeable signal;
+        it just flags that conditions changed so the trade can be protected/exited.
+
+        Faster timeframes are ignored on purpose: an M5 blip against an M15/H1 swing
+        is noise (e.g. #7 won despite a brief M5 down-flick). 'Against' = the live
+        trend regime on this TF flipped opposite the trade, or an opposing setup
+        formed on this TF. The latch clears when the market re-aligns (or a different
+        trade becomes the open one), so a genuine later turn warns again."""
+        trade_tf = str(holding["setup"] or "").split(":")[0] or "M5"
+        # only the trade's own timeframe or slower can warn about it
+        if self._TF_MIN.get(tf, 0) < self._TF_MIN.get(trade_tf, 0):
+            return
+        sid = holding["id"]
+        side = str(holding["direction"]).upper()                 # BUY / SELL
+        reg = (regime or "").upper()
+        trend_against = ((side == "BUY" and reg == "TRENDING_DOWN") or
+                         (side == "SELL" and reg == "TRENDING_UP"))
+        setup_against = (opposing is not None
+                         and opposing.direction.value.upper() != side)
+        if not (trend_against or setup_against):
+            if self._adverse_warned_id == sid:
+                self._adverse_warned_id = None                   # re-aligned: re-arm
+            return
+        if self._adverse_warned_id == sid:
+            return                                               # already warned
+        self._adverse_warned_id = sid
+
+        reasons = []
+        if trend_against:
+            reasons.append(f"the <b>{tf}</b> regime flipped to <b>{reg}</b>")
+        if setup_against:
+            reasons.append(f"an opposing <b>{opposing.direction.value} "
+                           f"{getattr(opposing, 'setup', '')}</b> setup formed on "
+                           f"<b>{tf}</b>")
+        why = " and ".join(reasons)
+        self.rlog.write(f"[{str(bar_close)[:16]}] ⚠ ADVERSE on open #{sid} "
+                        f"({side}, {trade_tf}): {why}")
+        self.notify(
+            f"⚠️ <b>Manage open #{sid} ({side} · {trade_tf})</b>\n"
+            f"Not a new signal — just a heads-up: {why}.\n"
+            f"Consider protecting this trade — move SL to <b>breakeven</b>, take "
+            f"partial, or reply <code>closed at &lt;price&gt;</code> when you're out. "
+            f"The bot stays on the one-position rule either way.")
 
     def _evaluate_once(self, force_reply_chat: Optional[str] = None):
         """Scan every enabled timeframe (highest edge first). Push the first valid
@@ -227,6 +294,11 @@ class GoldexApp:
         m5 = self.feed.bars(self.cfg["mt5"]["history_bars"])
         m5_step = (m5.index[-1] - m5.index[-2]) if len(m5) > 1 else dt.timedelta(minutes=5)
         today = self._today_str(m5.index[-1])
+        try:
+            server_t = self.feed.server_time()     # broker clock, for future-bar detection
+        except Exception:
+            server_t = None
+        now_wall = dt.datetime.utcnow()            # real time, for staleness (market closed)
 
         def _decide_log(bar_close, reason, took=False, sid=None, sig=None, tf="M5"):
             self.journal.log_decision(
@@ -255,16 +327,37 @@ class GoldexApp:
                 if df is None or len(df) < 2:
                     continue
                 newbar = df.index[-1]
+                step = (df.index[-1] - df.index[-2]) if len(df) > 1 else m5_step
+                bar_close = newbar + step
+                # MARKET-STATE GUARD (runs every cycle, BEFORE the signal dedup, so
+                # staleness can accumulate). Never trade a future/corrupt bar or a
+                # market that has stopped producing fresh bars (weekend/halt).
+                status = self._bar_status(tf, newbar, step, server_t, now_wall)
+                if status != "ok":
+                    if tf == "M5":
+                        self._market_state = "CLOSED"
+                        _decide_log(bar_close, (
+                            "market data rejected: bar is dated in the future (feed glitch)"
+                            if status == "future" else
+                            "market CLOSED / stale — no fresh bar forming, not trading"),
+                            tf="M5")
+                    continue
+                if tf == "M5":
+                    self._market_state = "OPEN"
+
                 forced_m5 = bool(force_reply_chat) and tf == "M5"
                 if self._last_bar_seen.get(tf) == newbar and not forced_m5:
                     continue                            # this closed bar already judged
                 self._last_bar_seen[tf] = newbar
-                step = (df.index[-1] - df.index[-2]) if len(df) > 1 else m5_step
-                bar_close = newbar + step
-                if tf == "H1":                       # cache HTF trend for confluence tags
-                    self._h1_trend = self._trend_of(df)
 
                 sig, reject = spec["engine"].evaluate_latest(df, spread_usd=spread)
+                # A position is open: we won't open a second (one-position rule),
+                # but watch the market turning against the open trade and warn once
+                # so it can be protected/exited instead of silently riding the flip.
+                if holding is not None:
+                    self._watch_open_trade(
+                        holding, regime=getattr(spec["engine"], "last_regime", ""),
+                        opposing=sig, tf=tf, bar_close=bar_close)
                 if sig is None:
                     if tf == "M5":
                         _decide_log(bar_close, reject or "no_setup_triggered", tf="M5")
@@ -306,12 +399,8 @@ class GoldexApp:
                             f"{pct:.0f}% of balance (cap {max_rpt:.0f}%). This timeframe "
                             f"needs a bigger account to trade safely.")
                     continue
-                aligned = None                       # H1-trend confluence (A+ vs counter)
-                if self._h1_trend and tf in ("M5", "M15", "M30"):
-                    sd = 1 if sig.direction.value == "BUY" else -1
-                    aligned = (sd == self._h1_trend)
                 sid, card = self._emit_signal(sig, tf, newbar, bar_close, spread, today,
-                                              plan, spec.get("manage", "fixed"), aligned)
+                                              plan, spec.get("manage", "fixed"))
                 _decide_log(bar_close, f"signal #{sid} {sig.direction.value} "
                             f"{getattr(sig, 'setup', '')}", took=True, sid=sid, sig=sig, tf=tf)
                 holding = {"id": sid}                   # now locked; no more emits this cycle
@@ -449,7 +538,7 @@ class GoldexApp:
                 card = formatter.status_card(
                     state=self.state, ladder_ref=risk.ladder_reference(self.state.balance),
                     cfg=self.cfg, can=can, reason=why, stats=self.journal.stats(),
-                    spread_usd=self._last_spread)
+                    spread_usd=self._last_spread, market_state=self._market_state)
             self.tg.send_message(chat_id, card)
 
         elif cmd == "log":

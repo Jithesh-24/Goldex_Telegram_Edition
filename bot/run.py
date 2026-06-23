@@ -15,11 +15,24 @@ import sys
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from bot.core.app import GoldexApp
+    from bot.core.multi_trader import main as multi_main
 else:
     from .core.app import GoldexApp
+    from .core.multi_trader import main as multi_main
 
 
 def main():
+    # Multi-symbol M30 engine — two editions share the same roster + token:
+    #   python -m bot.run --multi --live    # AUTO trader: places real demo orders
+    #   python -m bot.run --multi           # AUTO trader, dry-run (no orders)
+    #   python -m bot.run --multi --once    # one inspection pass, then exit
+    #   python -m bot.run --signal          # SIGNAL edition: best signal at a time, manual
+    if "--signal" in sys.argv:
+        multi_main([a for a in sys.argv[1:]])   # mode resolved from --signal
+        return
+    if "--multi" in sys.argv:
+        multi_main([a for a in sys.argv[1:] if a != "--multi"])
+        return
     app = GoldexApp()
     print("GOLDEX starting — Telegram + MT5 loops. Ctrl-C to stop.")
     app.run()

@@ -23,24 +23,18 @@ def manage_text(mode: str) -> str:
 def signal_card(*, signal_id: int, signal, lot_plan, ladder_ref: dict,
                 balance: float, trades_today: int, max_trades: int,
                 spread_usd: Optional[float], bar_close=None, timeframe: str = "M5",
-                manage: str = "fixed", htf_aligned=None) -> str:
+                manage: str = "fixed") -> str:
     d = signal.direction.value if hasattr(signal.direction, "value") else str(signal.direction)
     sp = f"${spread_usd:.2f}" if spread_usd is not None else "n/a"
     setup = getattr(signal, "setup", "") or ""
     reasons = "\n".join(f"  • {html.escape(r)}" for r in signal.reasoning[:6])
     close_line = (f"{timeframe} bar closed <code>{str(bar_close)[:16]}</code> (broker clock)\n"
                   if bar_close is not None else "")
-    if htf_aligned is True:
-        conf_line = "✅ <b>A+ — aligned with the H1 trend</b> (the higher-edge case)\n"
-    elif htf_aligned is False:
-        conf_line = "⚠️ <b>counter to the H1 trend — use smaller size</b>\n"
-    else:
-        conf_line = ""
     return (
         f"<b>⚡ GOLDEX SIGNAL #{signal_id}</b>  ({_emoji_dir(d)})  ·  <b>[{timeframe}]</b>\n"
         f"<b>{html.escape(signal.symbol)}</b> · <i>{html.escape(setup.replace('_', ' '))}</i>\n"
         f"👉 <b>Trade this on your {timeframe} chart</b>\n"
-        f"{conf_line}{close_line}"
+        f"{close_line}"
         f"conf <b>{signal.confidence}</b>/100 · {html.escape(signal.regime)} regime\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"<b>Entry</b>   <code>{signal.entry:.2f}</code>\n"
@@ -87,9 +81,11 @@ def signal_console(*, signal_id: int, signal, lot_plan, spread_usd=None,
 
 
 def status_card(*, state, ladder_ref: dict, cfg: dict, can: bool, reason: str,
-                stats: dict, spread_usd: Optional[float]) -> str:
+                stats: dict, spread_usd: Optional[float], market_state: str = "?") -> str:
     sp = f"${spread_usd:.2f}" if spread_usd is not None else "n/a"
     wr = stats.get("winrate", 0.0)
+    mkt = {"OPEN": "🟢 market OPEN", "CLOSED": "🔴 market CLOSED/stale"}.get(market_state,
+                                                                            "market —")
     return (
         f"<b>📊 GOLDEX STATUS</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
@@ -103,7 +99,7 @@ def status_card(*, state, ladder_ref: dict, cfg: dict, can: bool, reason: str,
         f"All-time: {stats.get('n',0)} signals · {stats.get('wins',0)}W/"
         f"{stats.get('losses',0)}L · win {wr*100:.0f}% · {stats.get('total_r',0):+.2f}R · "
         f"${stats.get('total_usd',0):+,.2f}\n"
-        f"Spread {sp} · {'🟢 ARMED' if can and not state.paused else '🔴 ' + ('PAUSED' if state.paused else 'HOLDING')}\n"
+        f"Spread {sp} · {mkt} · {'🟢 ARMED' if can and not state.paused else '🔴 ' + ('PAUSED' if state.paused else 'HOLDING')}\n"
         f"<i>{html.escape(reason)}</i>"
     )
 

@@ -107,9 +107,14 @@ def _confidence(setup: str, regime: str, is_long: bool) -> int:
 class MultiEngine:
     def __init__(self, symbol: str = "GOLD.i#", setups: Optional[List[str]] = None,
                  min_confidence: int = 50, volume_session_gate: bool = False,
-                 stops: Optional[dict] = None):
+                 stops: Optional[dict] = None, digits: int = 2,
+                 pip_size: Optional[float] = None):
         self.symbol = symbol
         self.min_confidence = min_confidence
+        # price precision for THIS symbol — gold/indices=2, FX=5, JPY pairs=3.
+        # Used for all SL/TP/entry rounding so multi-asset orders are broker-valid.
+        self.digits = int(digits)
+        self.pip_size = float(pip_size) if pip_size else None
         # 24/5 by default: volume setups may fire in ANY session when the market
         # aligns. Set True to restrict them to London/NY (slightly higher per-
         # trade edge, less coverage — see portfolio_backtest).
@@ -118,6 +123,11 @@ class MultiEngine:
         reg = get_registry()
         self.setups = [s for s in (setups or DEFAULT_SETUPS) if s in reg]
         self.instances = {name: reg[name]() for name in self.setups}
+        # Latest regime/session seen on the last evaluated bar — readable even when
+        # no setup triggered, so the app can watch the market turn against an open
+        # trade (one-position rule means evaluate_latest itself returns nothing).
+        self.last_regime = ""
+        self.last_session = ""
 
     def _structure_stops(self, feat, i, entry, is_long):
         """Tight SL/TP anchored to the RECENT micro structure (the extreme of the
@@ -126,7 +136,8 @@ class MultiEngine:
         fixed reward:risk. Tighter stops => the risk-% lot sizes up (compounds)
         instead of being stuck at the broker minimum."""
         c = self.stops
-        pip = float(c.get("pip_size", 0.10))
+        pip = self.pip_size or float(c.get("pip_size", 0.10))
+        dg = self.digits
         try:
             atr = float(feat["atr"].iat[i])
         except Exception:
@@ -151,8 +162,8 @@ class MultiEngine:
             dist = min(dist, cap * pip)
         dist = max(dist, pip)                         # never zero
         if is_long:
-            return round(entry - dist, 2), round(entry + rr * dist, 2)
-        return round(entry + dist, 2), round(entry - rr * dist, 2)
+            return round(entry - dist, dg), round(entry + rr * dist, dg)
+        return round(entry + dist, dg), round(entry - rr * dist, dg)
 
     def evaluate_latest(self, df: pd.DataFrame, *, spread_usd: Optional[float] = None,
                         **_ignored) -> Tuple[Optional[MultiSignal], Optional[str]]:
@@ -167,6 +178,7 @@ class MultiEngine:
         decision_i = len(df) - 1
         regime = str(feat["regime"].iat[decision_i])
         session = str(feat["session"].iat[decision_i])
+        self.last_regime, self.last_session = regime, session
 
         candidates = []
         for name, strat in self.instances.items():
@@ -219,7 +231,8 @@ class MultiEngine:
         ]
         sig = MultiSignal(
             symbol=self.symbol, direction=Dir("BUY" if is_long else "SELL"),
-            entry=round(entry, 2), stop_loss=round(sl, 2), take_profit=round(tp, 2),
+            entry=round(entry, self.digits), stop_loss=round(sl, self.digits),
+            take_profit=round(tp, self.digits),
             confidence=conf, regime=regime, reasoning=reasoning, reward_risk=rr,
             setup=setup, session=session,
             meta={"setup": setup, "tag": sg.tag, "spread_usd": spread_usd})
