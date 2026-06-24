@@ -839,8 +839,13 @@ def main(argv=None):
             else:
                 ok, why = regime_gate.allowed(sig.setup, sig.regime, sig.direction.value == "BUY")
                 cv = edge_table.conviction(sig.setup, sig.regime, default=t._edge_default)
-                verdict = ("GATED:" + why if not ok
-                           else f"conv {cv:g}x" if cv > 0 else "EDGE-SKIP")
+                cv_eff = max(t.re.cfg.conviction_min, min(t.re.cfg.conviction_max, cv))
+                if t.regime_gate_on and not ok:           # only gates if it's ON live
+                    verdict = "GATED:" + why
+                elif cv <= 0:
+                    verdict = "EDGE-SKIP"
+                else:
+                    verdict = f"WOULD TAKE conv {cv_eff:g}x"
                 print(f"  {sym:11} {ctx.tf} {sig.direction.value} {sig.setup} {sig.regime} -> {verdict}")
         return
     t.run()
