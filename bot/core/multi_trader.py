@@ -127,6 +127,9 @@ class MultiTrader:
         # to instead trade unproven buckets at base risk (conviction 1.0).
         self.edge_only = bool(rcfg.get("edge_only", True))
         self._edge_default = 0.0 if self.edge_only else 1.0
+        # entry-selectivity toggles (LOOSE-FIRST methodology: start open, tighten
+        # only from LIVE data). regime_gate off = collect data on counter-trend too.
+        self.regime_gate_on = bool(mc.get("regime_gate", True))
         ex_cfg = mc.get("exits", {})
         self.place_tp = bool(ex_cfg.get("place_tp", False))   # False = trailing owns exits
 
@@ -552,11 +555,12 @@ class MultiTrader:
             return
 
         is_long = sig.direction.value == "BUY"
-        # --- Layer-0 entry gates: regime + cooldown ----------------------- #
-        ok, why = regime_gate.allowed(sig.setup, sig.regime, is_long)
-        if not ok:
-            self.rlog.write(f"[{ctx.symbol}] {sig.setup} {sig.direction.value} GATED: {why}")
-            return
+        # --- Layer-0 entry gates: regime (optional) + cooldown ------------ #
+        if self.regime_gate_on:
+            ok, why = regime_gate.allowed(sig.setup, sig.regime, is_long)
+            if not ok:
+                self.rlog.write(f"[{ctx.symbol}] {sig.setup} {sig.direction.value} GATED: {why}")
+                return
         blocked, why = self.re.cooldown.blocked(sig.setup, ctx.symbol)
         if blocked:
             self.rlog.write(f"[{ctx.symbol}] {sig.setup} {why}")
@@ -669,10 +673,11 @@ class MultiTrader:
             f"{len(self.symbols)} symbols — risk {self.re.cfg.base_risk_pct}% base, "
             f"heat {self.re.cfg.portfolio_heat_pct}% — RUNNING")
         es = edge_table.summary()
-        self.rlog.write(f"[EDGE] conviction sizing {'ON (edge_only)' if self.edge_only else 'ON'} — "
-                        f"{es['buckets']} proven buckets ({es['press_3x']}x3, {es['solid_2x']}x2, "
-                        f"{es['base_1x']}x1); unproven -> "
-                        f"{'SKIP' if self.edge_only else 'base'}")
+        conv_flat = (self.re.cfg.conviction_min == 1.0 and self.re.cfg.conviction_max == 1.0)
+        conv_desc = "FLAT(1x)" if conv_flat else f"press {es['buckets']} proven buckets"
+        self.rlog.write(
+            f"[EDGE] edge_only={'ON (skip unproven)' if self.edge_only else 'OFF (trade all)'} · "
+            f"regime_gate={'ON' if self.regime_gate_on else 'OFF'} · conviction={conv_desc}")
         link_down = False
         last_scan = 0.0
         while not self._stop:
