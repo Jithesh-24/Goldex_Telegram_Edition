@@ -40,6 +40,7 @@ class ManagedPosition:
     peak_price: float = 0.0   # best price seen in our favour
     mfe_r: float = 0.0        # max favourable excursion, in R
     mae_r: float = 0.0        # max adverse excursion, in R (positive number)
+    lock_armed: bool = False  # broker SL has been pushed to breakeven (outage-proof)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -138,6 +139,20 @@ class PositionManager:
                          f"(peak {pos.mfe_r:.2f}R -> {f:.2f}R, banked)")
                 return f"EXIT:giveback({pos.mfe_r:.2f}R)"
 
+        # broker-side BE lock (OUTAGE INSURANCE): once peaked >= gb_arm_r, push the
+        # REAL stop to breakeven so a disconnect/crash can't turn a winner into a
+        # loser (backtest: 0 expectancy cost when live — give-back dominates). This
+        # is what would have saved the US100 round-trip during the 44-min outage.
+        buf = self.be_buffer_frac * pos.risk
+        if (self.gb_arm_r > 0 and not pos.lock_armed and pos.mfe_r >= self.gb_arm_r):
+            be = round(pos.entry + buf if is_buy(pos) else pos.entry - buf, digits)
+            improves = (be > pos.cur_sl) if is_buy(pos) else (be < pos.cur_sl)
+            if improves and self.ex.modify_sl(pos.ticket, be):
+                pos.cur_sl = be
+                pos.lock_armed = True
+                self.log(f"[LOCK] #{pos.ticket} {pos.symbol} broker SL -> breakeven "
+                         f"(peak {pos.mfe_r:.2f}R, outage-proof)")
+
         if self.reversal_exit_on:
             cut, why = reversal_exit(pos, regime)
             if cut and self.ex.close(pos.ticket):
@@ -145,7 +160,6 @@ class PositionManager:
                          f"(MFE {pos.mfe_r:.2f}R)")
                 return f"EXIT:{why}"
 
-        buf = self.be_buffer_frac * pos.risk
         new_sl = desired_sl(pos, price, arm_r=self.arm_r, trail_r=self.trail_r,
                             be_buffer=buf)
         if new_sl is None:

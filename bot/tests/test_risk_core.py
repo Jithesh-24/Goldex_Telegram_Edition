@@ -133,9 +133,9 @@ def test_trailing_math():
 
 
 class _FakeEx:
-    def __init__(self): self.closed = []
+    def __init__(self): self.closed = []; self.sl_moves = []
     def close(self, ticket): self.closed.append(ticket); return True
-    def modify_sl(self, ticket, sl, tp=None): return True
+    def modify_sl(self, ticket, sl, tp=None): self.sl_moves.append((ticket, sl)); return True
 
 
 def test_giveback_exit():
@@ -155,6 +155,22 @@ def test_giveback_exit():
     act = pm_.manage(p, price=100.3, digits=2)
     assert ex.closed == [7] and act.startswith("EXIT:giveback")
     print("giveback exit OK")
+
+
+def test_broker_be_lock():
+    # the US100 case: peaks ~0.94R (>=0.6R arm) -> broker SL must move to BE so an
+    # outage can't turn it into a loss. (be_buffer 0 for an exact-BE assertion.)
+    from bot.core.position_manager import PositionManager
+    ex = _FakeEx()
+    pm_ = PositionManager(ex, arm_r=1.0, trail_r=0.75, gb_arm_r=0.6, gb_frac=0.40,
+                          be_buffer_frac=0.0, reversal_exit_on=False)
+    p = ManagedPosition(ticket=9, symbol="US100", direction="SELL", entry=29438.0,
+                        risk=80.0, cur_sl=29518.0)
+    # SELL up to +0.94R, NOT a give-back retrace yet -> broker SL must jump to BE
+    pm_.manage(p, price=29438.0 - 0.94 * 80.0, digits=2)
+    assert p.lock_armed and approx(p.cur_sl, 29438.0, 1e-6), (p.lock_armed, p.cur_sl)
+    assert ex.sl_moves and ex.sl_moves[-1] == (9, 29438.0)
+    print("broker BE-lock OK")
 
 
 def test_reversal_exit():
