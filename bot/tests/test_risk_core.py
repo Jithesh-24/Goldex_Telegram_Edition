@@ -132,6 +132,31 @@ def test_trailing_math():
     print("trailing math OK")
 
 
+class _FakeEx:
+    def __init__(self): self.closed = []
+    def close(self, ticket): self.closed.append(ticket); return True
+    def modify_sl(self, ticket, sl, tp=None): return True
+
+
+def test_giveback_exit():
+    from bot.core.position_manager import PositionManager
+    ex = _FakeEx()
+    pm_ = PositionManager(ex, arm_r=1.0, trail_r=0.75, gb_arm_r=0.6, gb_frac=0.40,
+                          reversal_exit_on=False)
+    p = ManagedPosition(ticket=7, symbol="X", direction="BUY", entry=100.0,
+                        risk=1.0, cur_sl=99.0)
+    # run to +0.7R peak (arms give-back since >=0.6R)
+    pm_.manage(p, price=100.7, digits=2)
+    assert approx(p.mfe_r, 0.7, 1e-6) and not ex.closed
+    # small pullback to +0.5R: 0.5 > 0.7*0.6=0.42 -> NOT yet a give-back
+    pm_.manage(p, price=100.5, digits=2)
+    assert not ex.closed
+    # deeper pullback to +0.3R: 0.3 <= 0.42 -> give-back exit fires
+    act = pm_.manage(p, price=100.3, digits=2)
+    assert ex.closed == [7] and act.startswith("EXIT:giveback")
+    print("giveback exit OK")
+
+
 def test_reversal_exit():
     p = ManagedPosition(ticket=1, symbol="X", direction="BUY", entry=100, risk=1)
     assert pm.reversal_exit(p, "TRENDING_DOWN")[0]

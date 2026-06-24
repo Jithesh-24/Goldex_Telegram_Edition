@@ -147,7 +147,12 @@ class MultiTrader:
             trail_r=float(ex_cfg.get("trail_r", 0.75)),
             be_buffer_frac=float(ex_cfg.get("be_buffer_frac", 0.05)),
             reversal_exit_on=bool(ex_cfg.get("reversal_exit", True)),
+            gb_arm_r=float(ex_cfg.get("give_back_arm_r", 0.6)),
+            gb_frac=float(ex_cfg.get("give_back_frac", 0.40)),
             log=lambda m: self.rlog.write(m))
+        # manage open trades FASTER than we scan for new ones, so trailing /
+        # give-back react to fast moves instead of only every scan poll.
+        self.manage_poll = int(mc.get("manage_seconds", 5))
 
         # --- protective guards: news, spread, stale feed ------------------- #
         guards = mc.get("guards", {})
@@ -669,6 +674,7 @@ class MultiTrader:
                         f"{es['base_1x']}x1); unproven -> "
                         f"{'SKIP' if self.edge_only else 'base'}")
         link_down = False
+        last_scan = 0.0
         while not self._stop:
             try:
                 # connection guard: if the broker link is down, pause ALL work and
@@ -682,24 +688,29 @@ class MultiTrader:
                         mt5.initialize()
                     except Exception:
                         pass
-                    time.sleep(self.poll)
+                    time.sleep(self.manage_poll)
                     continue
                 if link_down:
                     link_down = False
                     self.rlog.write("[LINK] reconnected — re-syncing positions and resuming")
                     self._rebuild_managed()      # adopt/re-sync after the outage
-                self.news.maybe_daily_update()
                 self._roll_day()
                 acc = self.executor.account()
+                # FAST lane (every manage_poll): protect/trail/give-back + reconcile
                 self._reconcile()
-                self._manage_all()              # protect/trail open trades FIRST
-                if not self._emergency_check(acc):
-                    for ctx in self.symbols.values():
-                        self._scan(ctx)
-                self._heartbeat(acc)
+                self._manage_all()
+                # SLOW lane (every poll): scan for new entries + news + heartbeat
+                now = time.time()
+                if now - last_scan >= self.poll:
+                    last_scan = now
+                    self.news.maybe_daily_update()
+                    if not self._emergency_check(acc):
+                        for ctx in self.symbols.values():
+                            self._scan(ctx)
+                    self._heartbeat(acc)
             except Exception as e:
                 self.rlog.write(f"[ERROR] loop: {e}")
-            time.sleep(self.poll)
+            time.sleep(self.manage_poll)
 
     # ------------------------------------------------- signal edition (kept) #
     @staticmethod
