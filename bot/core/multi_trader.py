@@ -631,8 +631,9 @@ class MultiTrader:
             f"Entry <b>{res.entry}</b>  SL <b>{res.sl}</b>  (trailing, no fixed TP)\n"
             f"Lot {res.lot}  risk ${res.risk_usd:.2f}  {dec.reason}\n"
             f"{sig.session} · {sig.regime} · conf {sig.confidence}/100  (#{sid})")
+        conv_eff = max(self.re.cfg.conviction_min, min(self.re.cfg.conviction_max, conv))
         self.rlog.write(f"[{tag}] {ctx.symbol} {sig.direction.value} {sig.setup} {ctx.tf} "
-                        f"conv {conv:g}x · entry={res.entry} sl={res.sl} lot={res.lot} "
+                        f"conv {conv_eff:g}x · entry={res.entry} sl={res.sl} lot={res.lot} "
                         f"risk=${res.risk_usd:.2f} | {dec.reason}")
 
         if not res.dry_run and res.ticket:
