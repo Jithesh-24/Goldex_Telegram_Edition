@@ -128,6 +128,8 @@ class MultiEngine:
         # trade (one-position rule means evaluate_latest itself returns nothing).
         self.last_regime = ""
         self.last_session = ""
+        self.last_atr_pct = 0.0
+        self.last_norm_slope = 0.0
 
     def _structure_stops(self, feat, i, entry, is_long):
         """Tight SL/TP anchored to the RECENT micro structure (the extreme of the
@@ -179,6 +181,15 @@ class MultiEngine:
         regime = str(feat["regime"].iat[decision_i])
         session = str(feat["session"].iat[decision_i])
         self.last_regime, self.last_session = regime, session
+        # decision-bar context features for the meta-model (feature parity)
+        try:
+            self.last_atr_pct = float(feat["atr_pct"].iat[decision_i])
+        except Exception:
+            self.last_atr_pct = 0.0
+        try:
+            self.last_norm_slope = float(feat["norm_slope"].iat[decision_i])
+        except Exception:
+            self.last_norm_slope = 0.0
 
         candidates = []
         for name, strat in self.instances.items():

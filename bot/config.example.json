@@ -48,7 +48,7 @@
       "base_risk_pct": 1.5,
       "edge_only": true,
       "conviction_min": 0.5,
-      "conviction_max": 3.0,
+      "conviction_max": 2.5,
       "portfolio_heat_pct": 6.0,
       "cluster_caps": {
         "indices": 2.5,
@@ -199,7 +199,8 @@
         ]
       }
     },
-    "manage_seconds": 5
+    "manage_seconds": 5,
+    "meta_model": true
   },
   "log": {
     "to_file": true,

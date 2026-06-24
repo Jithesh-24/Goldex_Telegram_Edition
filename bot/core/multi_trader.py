@@ -44,6 +44,7 @@ from .runlog import RunLog
 from . import clusters, regime_gate
 from . import risk_engine as RE
 from . import edge_table
+from .meta_model import MetaModel
 from .news import NewsFilter
 from .position_manager import PositionManager, ManagedPosition
 
@@ -188,6 +189,12 @@ class MultiTrader:
         sub = "signal" if self.mode == "signal" else "live"
         self.rlog = RunLog(os.path.join(self._data_dir(), "logs", sub, tag))
         self.journal = Journal(f"journal_{sub}_{tag}.db")
+
+        # meta-labeling model (secondary P(win) filter + conviction sizer). On by
+        # default; falls back to flat/edge_table if the model file is absent.
+        self.meta = (MetaModel.load(os.path.join(self._data_dir(), "meta_model.pkl"),
+                     log=lambda m: self.rlog.write(m))
+                     if mc.get("meta_model", True) else None)
 
         # ---- build the book (per-symbol tf/cluster/setups) --------------- #
         book = mc.get("book") or self._book_from_legacy(mc) or DEFAULT_BOOK
@@ -582,19 +589,43 @@ class MultiTrader:
         acc = self.executor.account()
         if self._emergency_check(acc):
             return
-        self._take(ctx, sig, df.index[-1])
 
-    def _take(self, ctx: SymbolCtx, sig, bar_time):
+        # --- conviction: meta-model P(win) if available, else edge table --- #
+        if self.meta is not None:
+            feats = self._meta_features(ctx, sig, df)
+            pw = self.meta.pwin(feats)
+            if pw < self.meta.min_pwin:
+                self.rlog.write(f"[{ctx.symbol}] {sig.setup} META-SKIP "
+                                f"P(win) {pw:.2f} < {self.meta.min_pwin:.2f}")
+                return
+            conv = MetaModel.conviction_from_pwin(
+                pw, self.re.cfg.conviction_min, self.re.cfg.conviction_max)
+            convtag = f"P(win) {pw:.2f}"
+        else:
+            conv = edge_table.conviction(sig.setup, sig.regime, default=self._edge_default)
+            if conv <= 0.0:
+                self.rlog.write(f"[{ctx.symbol}] {sig.setup} EDGE-SKIP "
+                                f"({sig.regime}: not a walk-forward-proven bucket)")
+                return
+            convtag = f"{conv:g}x"
+        self._take(ctx, sig, df.index[-1], conv, convtag)
+
+    def _meta_features(self, ctx: SymbolCtx, sig, df) -> dict:
+        """Build the meta-model feature dict — parity with bot/train_meta_model.py."""
+        bt = df.index[-1]
+        closes = df["close"]
+        ret12 = float(closes.iloc[-1] / closes.iloc[-13] - 1.0) if len(closes) >= 13 else 0.0
+        return {"sym": ctx.key, "setup": sig.setup, "regime": sig.regime,
+                "session": sig.session, "hour": int(bt.hour), "dow": int(bt.dayofweek),
+                "long": 1 if sig.direction.value == "BUY" else 0,
+                "norm_slope": ctx.engine.last_norm_slope, "atr_pct": ctx.engine.last_atr_pct,
+                "ret12": ret12, "rr": float(sig.reward_risk)}
+
+    def _take(self, ctx: SymbolCtx, sig, bar_time, conv: float, convtag: str = ""):
         acc = self.executor.account()
         if not acc:
             return
         sl_dist = abs(sig.entry - sig.stop_loss)
-        # --- edge conviction: bet proportional to MEASURED edge ------------ #
-        conv = edge_table.conviction(sig.setup, sig.regime, default=self._edge_default)
-        if conv <= 0.0:
-            self.rlog.write(f"[{ctx.symbol}] {sig.setup} EDGE-SKIP "
-                            f"({sig.regime}: not a walk-forward-proven bucket)")
-            return
         # --- Layers 1+2+3+1b: adaptive size under heat/cluster/drawdown ---- #
         dec = self.re.size(equity=acc.equity, peak_equity=self.peak_equity,
                            cluster=ctx.cluster, open_risks=self._open_risks(),
@@ -631,9 +662,8 @@ class MultiTrader:
             f"Entry <b>{res.entry}</b>  SL <b>{res.sl}</b>  (trailing, no fixed TP)\n"
             f"Lot {res.lot}  risk ${res.risk_usd:.2f}  {dec.reason}\n"
             f"{sig.session} · {sig.regime} · conf {sig.confidence}/100  (#{sid})")
-        conv_eff = max(self.re.cfg.conviction_min, min(self.re.cfg.conviction_max, conv))
         self.rlog.write(f"[{tag}] {ctx.symbol} {sig.direction.value} {sig.setup} {ctx.tf} "
-                        f"conv {conv_eff:g}x · entry={res.entry} sl={res.sl} lot={res.lot} "
+                        f"{convtag} · entry={res.entry} sl={res.sl} lot={res.lot} "
                         f"risk=${res.risk_usd:.2f} | {dec.reason}")
 
         if not res.dry_run and res.ticket:
@@ -673,12 +703,18 @@ class MultiTrader:
             f"({'demo' if acc.is_demo else 'REAL'}) equity ${acc.equity:.2f} — "
             f"{len(self.symbols)} symbols — risk {self.re.cfg.base_risk_pct}% base, "
             f"heat {self.re.cfg.portfolio_heat_pct}% — RUNNING")
-        es = edge_table.summary()
-        conv_flat = (self.re.cfg.conviction_min == 1.0 and self.re.cfg.conviction_max == 1.0)
-        conv_desc = "FLAT(1x)" if conv_flat else f"press {es['buckets']} proven buckets"
-        self.rlog.write(
-            f"[EDGE] edge_only={'ON (skip unproven)' if self.edge_only else 'OFF (trade all)'} · "
-            f"regime_gate={'ON' if self.regime_gate_on else 'OFF'} · conviction={conv_desc}")
+        if self.meta is not None:
+            self.rlog.write(
+                f"[SIZING] meta-model P(win) — skip < {self.meta.min_pwin:.2f}, "
+                f"conviction {self.re.cfg.conviction_min:g}x–{self.re.cfg.conviction_max:g}x by P(win); "
+                f"regime_gate={'ON' if self.regime_gate_on else 'OFF'}")
+        else:
+            es = edge_table.summary()
+            conv_flat = (self.re.cfg.conviction_min == 1.0 and self.re.cfg.conviction_max == 1.0)
+            conv_desc = "FLAT(1x)" if conv_flat else f"press {es['buckets']} proven buckets"
+            self.rlog.write(
+                f"[SIZING] edge_table · edge_only={'ON' if self.edge_only else 'OFF'} · "
+                f"regime_gate={'ON' if self.regime_gate_on else 'OFF'} · conviction={conv_desc}")
         link_down = False
         last_scan = 0.0
         while not self._stop:
@@ -839,14 +875,19 @@ def main(argv=None):
                 print(f"  {sym:11} {ctx.tf} {len(df)} bars -> {reject}")
             else:
                 ok, why = regime_gate.allowed(sig.setup, sig.regime, sig.direction.value == "BUY")
-                cv = edge_table.conviction(sig.setup, sig.regime, default=t._edge_default)
-                cv_eff = max(t.re.cfg.conviction_min, min(t.re.cfg.conviction_max, cv))
-                if t.regime_gate_on and not ok:           # only gates if it's ON live
+                if t.regime_gate_on and not ok:
                     verdict = "GATED:" + why
-                elif cv <= 0:
-                    verdict = "EDGE-SKIP"
+                elif t.meta is not None:
+                    pw = t.meta.pwin(t._meta_features(ctx, sig, df))
+                    if pw < t.meta.min_pwin:
+                        verdict = f"META-SKIP P(win) {pw:.2f}"
+                    else:
+                        cv = MetaModel.conviction_from_pwin(pw, t.re.cfg.conviction_min, t.re.cfg.conviction_max)
+                        verdict = f"WOULD TAKE P(win) {pw:.2f} -> conv {cv:.1f}x"
                 else:
-                    verdict = f"WOULD TAKE conv {cv_eff:g}x"
+                    cv = edge_table.conviction(sig.setup, sig.regime, default=t._edge_default)
+                    verdict = (f"WOULD TAKE conv {max(t.re.cfg.conviction_min, min(t.re.cfg.conviction_max, cv)):g}x"
+                               if cv > 0 else "EDGE-SKIP")
                 print(f"  {sym:11} {ctx.tf} {sig.direction.value} {sig.setup} {sig.regime} -> {verdict}")
         return
     t.run()
