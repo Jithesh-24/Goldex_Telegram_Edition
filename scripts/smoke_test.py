@@ -9,12 +9,17 @@ Run from Goldex_Telegram_Edition/ :   python -m bot.smoke_test
 """
 from __future__ import annotations
 import os
+
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import os
 import pandas as pd
 
-from .core.engine_bridge import EngineBridge, build_config, _PHASE2
-from .core import risk, formatter
-from .core.settings import load_config, State
-from .core.journal import Journal
+from bot.core.engine_bridge import EngineBridge, build_config, _PHASE2
+from bot.core import risk, formatter
+from bot.core.settings import load_config, State
+from bot.core.journal import Journal
 
 import sys
 sys.path.insert(0, _PHASE2)

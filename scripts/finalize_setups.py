@@ -10,6 +10,11 @@ but-rare one. Quality floor: full-sample expR >= MIN_EXPR.
 Run:  python -m bot.finalize_setups
 """
 from __future__ import annotations
+import os
+
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import os, sys
 ENGINE = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "engine"))
 sys.path.insert(0, ENGINE)

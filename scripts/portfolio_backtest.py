@@ -15,6 +15,11 @@ so it is apples-to-apples with the validated research.
 Run from Goldex_Telegram_Edition/ :  python -m bot.portfolio_backtest
 """
 from __future__ import annotations
+import os
+
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import os, sys
 
 RESEARCH = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "engine"))

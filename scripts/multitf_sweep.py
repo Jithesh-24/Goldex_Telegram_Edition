@@ -13,6 +13,11 @@ halves with enough trades. Only robust combos should ever go live.
 Run from Goldex_Telegram_Edition/ :  python -m bot.multitf_sweep
 """
 from __future__ import annotations
+import os
+
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import os, sys
 
 ENGINE = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "engine"))

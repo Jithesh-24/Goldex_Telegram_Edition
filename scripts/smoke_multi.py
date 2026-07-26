@@ -8,12 +8,17 @@ and that lot sizing + governor still apply.
 Run from Goldex_Telegram_Edition/ :  python -m bot.smoke_multi
 """
 from __future__ import annotations
+import os
+
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import os, sys
 import pandas as pd
 
-from .core.multi_engine import MultiEngine, _ENGINE, SETUP_META, VOLUME_OK_SESSIONS, VOLUME_SETUPS
-from .core import risk
-from .core.settings import load_config, State
+from bot.core.multi_engine import MultiEngine, _ENGINE, SETUP_META, VOLUME_OK_SESSIONS, VOLUME_SETUPS
+from bot.core import risk
+from bot.core.settings import load_config, State
 
 sys.path.insert(0, _ENGINE)
 from framework import features, data as fdata    # noqa: E402

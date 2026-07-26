@@ -1,3 +1,8 @@
+import os
+
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import os, sys, pickle, warnings
 warnings.filterwarnings("ignore")
 ROOT = r"D:\TRIYX Group\Projects\Trading Bots\Goldex_Telegram_Edition"

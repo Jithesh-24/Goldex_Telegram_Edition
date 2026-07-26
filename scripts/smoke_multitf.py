@@ -14,6 +14,11 @@ live market loop makes. It proves:
 Run from Goldex_Telegram_Edition/ :  python -m bot.smoke_multitf
 """
 from __future__ import annotations
+import os
+
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import os, sys, math
 
 ENGINE = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "engine"))

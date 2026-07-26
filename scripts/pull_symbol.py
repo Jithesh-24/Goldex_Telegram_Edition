@@ -14,6 +14,11 @@ It saves engine/datasets/<symbol>_m5_clean.parquet. Then grade it with:
 and we enable it live ONLY if it shows a robust edge.
 """
 from __future__ import annotations
+import os
+
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import os, sys
 
 ENGINE = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "engine"))
