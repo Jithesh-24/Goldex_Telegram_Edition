@@ -1,29 +1,43 @@
-# Python
+# Python Caches & IDEs
 __pycache__/
+*.pyc
 *.py[cod]
 *.egg-info/
 .venv/
 venv/
+.claude/
+.idea/
+.vscode/
 
 # OS
 .DS_Store
 Thumbs.db
 
-# Bot secrets & runtime state (never commit)
+# Secrets & Credentials
+.telegram_token
+bot/.telegram_token
+config.json
 bot/config.json
 bot/config.conservative.json
-bot/.telegram_token
+bot/config.pre_82profile.json
+
+# Databases & State
+*.db
+*.sqlite
 bot/data/*.db
+bot/data/logs/
+bot/data/portfolio_auto_*.json
+bot/data/journal_live_*.db
+bot/data/journal_live_*.json
 bot/data/state.json
 bot/data/news_calendar.json
 bot/data/journal_export_*.csv
 bot/data/smoke_journal.db
 bot/data/journal_*.txt
-bot/data/logs/
 bot/data/portfolio_*.json
 bot/data/_archive*/
 
-# Broker-pulled datasets — reproducible via `python -m bot.pull_symbol`, kept out
-# of the repo to stay lean. The shipped XAUUSD sample is the exception.
-engine/datasets/*_m5_clean.parquet
+# Datasets
+*.parquet
+engine/datasets/*.parquet
 !engine/datasets/xauusd_m5_clean.parquet
