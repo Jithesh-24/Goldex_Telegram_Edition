@@ -8,6 +8,8 @@ venv/
 .claude/
 .idea/
 .vscode/
+docs/
+.superpowers/
 
 # OS
 .DS_Store
