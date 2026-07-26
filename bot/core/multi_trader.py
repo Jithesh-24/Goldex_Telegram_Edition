@@ -52,6 +52,38 @@ _TF = {"M5": "TIMEFRAME_M5", "M15": "TIMEFRAME_M15", "M30": "TIMEFRAME_M30",
        "H1": "TIMEFRAME_H1", "H4": "TIMEFRAME_H4"}
 _TF_MIN = {"M5": 5, "M15": 15, "M30": 30, "H1": 60, "H4": 240}
 
+# Per-cluster trading session windows (UTC hours, inclusive)
+# Bot should only take NEW entries during these windows
+_SESSION_GATE = {
+    "metals":       [(7, 9), (12, 16), (14, 17)],   # London open, NY COMEX, NY PM
+    "indices":      [(7, 9), (13, 17)],               # London open, NY session
+    "fx_eurgbp":    [(7, 12), (13, 17)],              # London + NY
+    "fx_jpy":       [(0, 4), (7, 12)],                # Asian session + London
+    "fx_commodity": [(7, 12), (13, 18)],              # London + NY/oil hours
+}
+
+def _in_session(cluster: str, now_utc: dt.datetime) -> bool:
+    """Returns True if current UTC hour is within a valid session for this cluster."""
+    windows = _SESSION_GATE.get(cluster, [])
+    if not windows:
+        return True  # no gate = always allowed
+    h = now_utc.hour
+    return any(start <= h < end for start, end in windows)
+
+# Auto-scaling: risk parameters scale as account grows
+RISK_TIERS = [
+    # (min_balance, max_balance, base_risk_pct, heat_pct, conviction_max)
+    # GOLD-only profile: small base% so min-lot (not conviction) governs size at
+    # tiny accounts; heat allows ~1 gold trade at $82 (min-lot M15 ~10%). conv_max
+    # 3.0 lets the strongest walk-forward regime buckets size up once affordable.
+    (0,       300,    3.0, 12.0, 3.0),
+    (300,     2000,   3.0, 18.0, 3.0),
+    (2000,    10000,  2.5, 15.0, 2.5),
+    (10000,   50000,  2.0, 10.0, 2.0),
+    (50000,   200000, 1.5, 8.0,  1.8),
+    (200000,  999999, 1.0, 6.0,  1.5),
+]
+
 # Logical instrument -> broker name prefixes. Same BOOK runs on any broker.
 INSTRUMENTS: Dict[str, List[str]] = {
     "gold":   ["XAUUSD", "GOLD"],
@@ -145,14 +177,51 @@ class MultiTrader:
             max_open_positions=int(mc.get("envelope", {}).get("max_open_positions", 50)),
             max_risk_pct=float(self.re.cfg.portfolio_heat_pct),
             one_per_symbol=True, dry_run=self.dry_run)
+        # be_lock_r: EARLY breakeven lock (decoupled from the trail) — the live-audit
+        # fix for the #1 leak (green trades round-tripping to a full -1R). Trail/
+        # give-back/partial still engage LATER so runners keep room. partial1_r set
+        # to ~1.0R where live winners actually reach (MFE p90 ~1.3R), not 1.5R+.
+        CLUSTER_EXIT_CONFIGS = {
+            "metals": {
+                # Gold = volatile + quick: lock BE early, trail tight, and bank on a
+                # shallow give-back so a fast spike isn't round-tripped. Get in,
+                # secure, get out.
+                "be_lock_r": 0.45, "arm_r": 0.8, "trail_r": 0.45,
+                "give_back_arm_r": 0.9, "give_back_frac": 0.35,
+                "partial1_r": 1.0, "partial1_pct": 0.40,
+            },
+            "indices": {
+                "be_lock_r": 0.50, "arm_r": 0.9, "trail_r": 0.60,
+                "give_back_arm_r": 1.2, "give_back_frac": 0.30,
+                "partial1_r": 1.2, "partial1_pct": 0.50,
+            },
+            "fx_eurgbp": {
+                "be_lock_r": 0.45, "arm_r": 0.8, "trail_r": 0.70,
+                "give_back_arm_r": 0.9, "give_back_frac": 0.35,
+                "partial1_r": 1.0, "partial1_pct": 0.50,
+            },
+            "fx_jpy": {
+                "be_lock_r": 0.45, "arm_r": 0.9, "trail_r": 0.75,
+                "give_back_arm_r": 1.1, "give_back_frac": 0.30,
+                "partial1_r": 1.2, "partial1_pct": 0.40,
+            },
+            "fx_commodity": {
+                "be_lock_r": 0.45, "arm_r": 0.8, "trail_r": 0.65,
+                "give_back_arm_r": 1.0, "give_back_frac": 0.30,
+                "partial1_r": 1.0, "partial1_pct": 0.45,
+            },
+        }
+
         self.pm = PositionManager(
             self.executor,
-            arm_r=float(ex_cfg.get("arm_r", 1.0)),
-            trail_r=float(ex_cfg.get("trail_r", 0.75)),
+            arm_r=float(ex_cfg.get("arm_r", 0.85)),
+            trail_r=float(ex_cfg.get("trail_r", 0.6)),
             be_buffer_frac=float(ex_cfg.get("be_buffer_frac", 0.05)),
             reversal_exit_on=bool(ex_cfg.get("reversal_exit", True)),
-            gb_arm_r=float(ex_cfg.get("give_back_arm_r", 0.6)),
-            gb_frac=float(ex_cfg.get("give_back_frac", 0.40)),
+            gb_arm_r=float(ex_cfg.get("give_back_arm_r", 1.2)),
+            gb_frac=float(ex_cfg.get("give_back_frac", 0.30)),
+            be_lock_r=float(ex_cfg.get("be_lock_r", 0.45)),
+            cluster_configs=CLUSTER_EXIT_CONFIGS,
             log=lambda m: self.rlog.write(m))
         # manage open trades FASTER than we scan for new ones, so trailing /
         # give-back react to fast moves instead of only every scan poll.
@@ -195,10 +264,18 @@ class MultiTrader:
         self.meta = (MetaModel.load(os.path.join(self._data_dir(), "meta_model.pkl"),
                      log=lambda m: self.rlog.write(m))
                      if mc.get("meta_model", True) else None)
+        # Raise the entry bar (clean entries): override the model's baked-in
+        # min_pwin from config so only higher-probability signals fire.
+        if self.meta is not None and mc.get("min_pwin") is not None:
+            self.meta.min_pwin = float(mc["min_pwin"])
+            self.rlog.write(f"[META] min_pwin overridden to {self.meta.min_pwin:.2f} (config)")
+        # Time-stop (get out — no holding for days): close a trade that has NOT
+        # reached the breakeven lock within this many minutes. 0 disables.
+        self.max_hold_min = float(mc.get("max_hold_min", 0) or 0)
 
         # ---- build the book (per-symbol tf/cluster/setups) --------------- #
         book = mc.get("book") or self._book_from_legacy(mc) or DEFAULT_BOOK
-        stops = {"mode": "strategy"}          # strategy-native SL distance (good per audit)
+        stops = mc.get("stops", {"mode": "strategy"})
         all_names = [s.name for s in (mt5.symbols_get() or [])]
         self.symbols: Dict[str, SymbolCtx] = {}
         for key, spec in book.items():
@@ -215,7 +292,8 @@ class MultiTrader:
                 continue
             eng = MultiEngine(symbol=concrete, setups=setups, min_confidence=self.min_conf,
                               stops=stops, digits=info.digits, pip_size=info.point)
-            self.symbols[concrete] = SymbolCtx(concrete, key, tf, clusters.cluster_of(key),
+            ctx_key = f"{concrete}:{tf}"
+            self.symbols[ctx_key] = SymbolCtx(concrete, key, tf, clusters.cluster_of(key),
                                                eng, info.digits, info.point)
             self.rlog.write(f"[BOOK] {key} -> {concrete}  {tf}  cluster={clusters.cluster_of(key)}  "
                             f"setups={','.join(setups)}")
@@ -225,6 +303,7 @@ class MultiTrader:
         self.day = dt.date.today().isoformat()
         eq = acc.equity if acc else 0.0
         self.peak_equity = eq
+        self._lifetime_peak = eq
         self.day_start_equity = eq
         self.start_balance = acc.balance if acc else 0.0
         self.halted = False
@@ -243,13 +322,22 @@ class MultiTrader:
         # funds it to $82, $500, etc.) is never mistaken for a drawdown. We only
         # keep a persisted high-water / day-start across a restart when trades are
         # actually open (genuine mid-session crash recovery).
+        # While FLAT, trading cannot move equity — so any gap between the
+        # persisted high-water and the current equity is a deposit / withdrawal,
+        # NOT a drawdown. Rebase ALL baselines (incl. lifetime_peak) to the live
+        # equity so a manual balance change can't poison the DD-scaling layer
+        # (a $184->$82 withdrawal was being read as a permanent 54% drawdown,
+        # clamping risk to the x0.10 floor).
         flat = len(self.executor.open_positions()) == 0
-        if flat and (abs(eq - self.peak_equity) > 1e-6 or abs(eq - self.day_start_equity) > 1e-6):
-            self.rlog.write(f"[REBASE] flat start — baseline reset to equity ${eq:.2f} "
-                            f"(was peak ${self.peak_equity:.2f}, day-start ${self.day_start_equity:.2f})")
+        if flat:
+            self.rlog.write(f"[REBASE] flat start — baselines reset to ${eq:.2f} "
+                            f"(was lifetime_peak ${self._lifetime_peak:.2f}, "
+                            f"peak ${self.peak_equity:.2f})")
             self.peak_equity = eq
             self.day_start_equity = eq
+            self._lifetime_peak = eq
         self.peak_equity = max(self.peak_equity, eq)
+        self._lifetime_peak = max(self._lifetime_peak, eq)
 
         cfg_off = mc.get("broker_utc_offset", None)
         self._cfg_offset = cfg_off
@@ -293,9 +381,14 @@ class MultiTrader:
     def _resolve(self, key: str, all_names: List[str]) -> Optional[str]:
         if key in all_names and mt5.symbol_select(key, True):
             return key
-        patterns = INSTRUMENTS.get(str(key).lower())
+        lookup_key = key.lower()
+        for suffix in ["_m5", "_m15", "_m30", "_h1", "_h4"]:
+            if lookup_key.endswith(suffix):
+                lookup_key = lookup_key[:-len(suffix)]
+                break
+        patterns = INSTRUMENTS.get(lookup_key)
         if patterns is None:
-            patterns = [self._clean(key)]
+            patterns = [self._clean(lookup_key)]
         best, best_score = None, -1e9
         for name in all_names:
             cn = self._clean(name)
@@ -321,7 +414,7 @@ class MultiTrader:
         return None
 
     def _detect_offset(self) -> int:
-        probes = list(self.symbols) + ["EURUSD", "EURUSD#", "GBPUSD#", "XAUUSD"]
+        probes = [ctx.symbol for ctx in self.symbols.values()] + ["EURUSD", "EURUSD#", "GBPUSD#", "XAUUSD"]
         freshest = None
         for sym in probes:
             t = mt5.symbol_info_tick(sym)
@@ -385,6 +478,7 @@ class MultiTrader:
         try:
             data = {
                 "peak_equity": self.peak_equity,
+                "lifetime_peak": self._lifetime_peak,
                 "day": self.day,
                 "day_start_equity": self.day_start_equity,
                 "cooldown": self.re.cooldown.to_dict(),
@@ -402,6 +496,7 @@ class MultiTrader:
             with open(self._portfolio_path, encoding="utf-8") as f:
                 d = json.load(f)
             self.peak_equity = float(d.get("peak_equity", self.peak_equity))
+            self._lifetime_peak = float(d.get("lifetime_peak", self.peak_equity))
             if d.get("day") == self.day:
                 self.day_start_equity = float(d.get("day_start_equity", self.day_start_equity))
             self.re.cooldown.load(d.get("cooldown", {}))
@@ -422,14 +517,30 @@ class MultiTrader:
             if p.ticket in self.managed:
                 continue
             risk = abs(p.price_open - p.sl) if p.sl else 0.0
-            ctx = self.symbols.get(p.symbol)
+            tf = "M5"
+            setup = ""
+            if p.comment and ":" in p.comment:
+                parts = p.comment.split(":")
+                if len(parts) >= 2:
+                    tf = parts[0]
+                    setup = parts[1]
+            ctx_key = f"{p.symbol}:{tf}"
+            ctx = self.symbols.get(ctx_key)
+            if not ctx:
+                # Fallback to look for any SymbolCtx matching p.symbol
+                for k, v in self.symbols.items():
+                    if v.symbol == p.symbol:
+                        ctx = v
+                        tf = v.tf
+                        break
             cl = ctx.cluster if ctx else clusters.cluster_of(p.symbol)
             self.managed[p.ticket] = ManagedPosition(
                 ticket=p.ticket, symbol=p.symbol, direction=p.direction,
                 entry=p.price_open, risk=risk or 1e-9, cur_sl=p.sl,
                 cluster=cl, peak_price=p.price_open,
-                opened_at=dt.datetime.utcnow().isoformat(timespec="seconds"))
-            self.rlog.write(f"[ADOPT] #{p.ticket} {p.symbol} {p.direction} resumed after restart")
+                opened_at=dt.datetime.utcnow().isoformat(timespec="seconds"),
+                volume=p.volume, tf=tf, setup=setup)
+            self.rlog.write(f"[ADOPT] #{p.ticket} {p.symbol} {p.direction} tf={tf} setup={setup} resumed after restart")
         self._save_portfolio()
 
     # --------------------------------------------------------------- core #
@@ -468,14 +579,37 @@ class MultiTrader:
     def _manage_all(self):
         """Advance every open trade one tick: MFE/MAE, breakeven, trail, reversal."""
         for ticket, pos in list(self.managed.items()):
-            ctx = self.symbols.get(pos.symbol)
+            ctx = self.symbols.get(f"{pos.symbol}:{pos.tf}")
+            if not ctx:
+                for k, v in self.symbols.items():
+                    if v.symbol == pos.symbol:
+                        ctx = v
+                        break
             price = self._price(pos.symbol, pos.direction)
             if price is None:
                 continue
             regime = ctx.engine.last_regime if ctx else ""
             digits = ctx.digits if ctx else 5
+            # Time-stop: if a trade hasn't earned its breakeven lock within the
+            # window, it's a dead/slow trade — cut it (no holding for days). A
+            # trade that HAS locked BE (lock_armed) is protected, so let it run.
+            if (self.max_hold_min > 0 and not pos.lock_armed
+                    and self._age_min(pos) >= self.max_hold_min):
+                if self.executor.close(pos.ticket):
+                    self.rlog.write(f"[TIME-STOP] #{pos.ticket} {pos.symbol} "
+                                    f"closed after {self.max_hold_min:.0f}min unproven "
+                                    f"(MFE {pos.mfe_r:.2f}R)")
+                    continue
             self.pm.manage(pos, price=price, regime=regime, digits=digits)
         self._save_portfolio()
+
+    def _age_min(self, pos) -> float:
+        """Minutes since the position opened (from persisted opened_at)."""
+        try:
+            t0 = dt.datetime.fromisoformat(pos.opened_at)
+            return (dt.datetime.utcnow() - t0).total_seconds() / 60.0
+        except Exception:
+            return 0.0
 
     def _reconcile(self):
         """Detect closed positions, write back outcome + MFE/MAE, feed the cooldown
@@ -503,7 +637,12 @@ class MultiTrader:
                         exit_reason=exit_reason)
                 except Exception:
                     pass
-            ctx = self.symbols.get(pos.symbol)
+            ctx = self.symbols.get(f"{pos.symbol}:{pos.tf}")
+            if not ctx:
+                for k, v in self.symbols.items():
+                    if v.symbol == pos.symbol:
+                        ctx = v
+                        break
             if ctx and pos.setup:
                 self.re.cooldown.record(pos.setup, pos.symbol, won=won)
             emoji = "✅" if won else "\U0001f53b"
@@ -515,6 +654,7 @@ class MultiTrader:
         acc = self.executor.account()
         if acc:
             self.peak_equity = max(self.peak_equity, acc.equity)
+            self._lifetime_peak = max(self._lifetime_peak, acc.equity)
         self._save_portfolio()
 
     def _closed_profit(self, ticket: int) -> float:
@@ -551,6 +691,9 @@ class MultiTrader:
                             f"waiting for next close")
             return
         ctx.last_bar = newbar
+        now_utc = dt.datetime.utcnow()
+        if not _in_session(ctx.cluster, now_utc):
+            return
         # stale-feed guard: if the latest bar is far older than its own width, the
         # feed is frozen / market effectively closed for this symbol — don't act.
         age_min = (dt.datetime.utcnow() - newbar.to_pydatetime()).total_seconds() / 60.0
@@ -591,6 +734,7 @@ class MultiTrader:
             return
 
         # --- conviction: meta-model P(win) if available, else edge table --- #
+        confluence_boost = ctx.engine.last_confluence_boost
         if self.meta is not None:
             feats = self._meta_features(ctx, sig, df)
             pw = self.meta.pwin(feats)
@@ -599,15 +743,17 @@ class MultiTrader:
                                 f"P(win) {pw:.2f} < {self.meta.min_pwin:.2f}")
                 return
             conv = MetaModel.conviction_from_pwin(
-                pw, self.re.cfg.conviction_min, self.re.cfg.conviction_max)
-            convtag = f"P(win) {pw:.2f}"
+                pw, self.re.cfg.conviction_min, self.re.cfg.conviction_max) * min(1.5, confluence_boost)
+            conv = round(min(self.re.cfg.conviction_max, max(self.re.cfg.conviction_min, conv)), 2)
+            convtag = f"P(win) {pw:.2f} (conf {confluence_boost:.1f}x)"
         else:
-            conv = edge_table.conviction(sig.setup, sig.regime, default=self._edge_default)
+            conv = edge_table.conviction(sig.setup, sig.regime, symbol_key=ctx.key, default=self._edge_default) * min(1.5, confluence_boost)
+            conv = round(min(self.re.cfg.conviction_max, max(self.re.cfg.conviction_min, conv)), 2)
             if conv <= 0.0:
                 self.rlog.write(f"[{ctx.symbol}] {sig.setup} EDGE-SKIP "
                                 f"({sig.regime}: not a walk-forward-proven bucket)")
                 return
-            convtag = f"{conv:g}x"
+            convtag = f"{conv:g}x (conf {confluence_boost:.1f}x)"
         self._take(ctx, sig, df.index[-1], conv, convtag)
 
     def _meta_features(self, ctx: SymbolCtx, sig, df) -> dict:
@@ -627,7 +773,7 @@ class MultiTrader:
             return
         sl_dist = abs(sig.entry - sig.stop_loss)
         # --- Layers 1+2+3+1b: adaptive size under heat/cluster/drawdown ---- #
-        dec = self.re.size(equity=acc.equity, peak_equity=self.peak_equity,
+        dec = self.re.size(equity=acc.equity, peak_equity=self._lifetime_peak,
                            cluster=ctx.cluster, open_risks=self._open_risks(),
                            conviction=conv)
         if not dec.ok:
@@ -672,7 +818,7 @@ class MultiTrader:
                 entry=res.entry, risk=abs(res.entry - res.sl) or sl_dist,
                 sid=sid, setup=sig.setup, cluster=ctx.cluster, risk_usd=res.risk_usd,
                 opened_at=dt.datetime.utcnow().isoformat(timespec="seconds"),
-                cur_sl=res.sl, peak_price=res.entry)
+                cur_sl=res.sl, peak_price=res.entry, volume=res.lot, tf=ctx.tf)
             self._save_portfolio()
 
     def _heartbeat(self, acc):
@@ -681,13 +827,29 @@ class MultiTrader:
             return
         self._last_heartbeat = now
         eq = acc.equity if acc else 0.0
+        if acc:
+            self._apply_risk_tier(acc.balance)
         heat = sum(p.risk_usd for p in self.managed.values())
         heat_pct = (100 * heat / eq) if eq else 0.0
-        dds, ddp = self.re.dd_scale(eq, self.peak_equity)
+        dds, ddp = self.re.dd_scale(eq, self._lifetime_peak)
         flag = f" HALTED({self.halt_reason})" if self.halted else ""
-        self.rlog.write(f"[HEARTBEAT] eq ${eq:.2f} peak ${self.peak_equity:.2f} "
+        self.rlog.write(f"[HEARTBEAT] eq ${eq:.2f} peak ${self._lifetime_peak:.2f} "
                         f"DD {ddp:.1f}% (x{dds:.2f}) open {len(self.managed)} "
                         f"heat {heat_pct:.1f}%{flag}")
+
+    def _apply_risk_tier(self, balance: float):
+        """Auto-scale risk parameters to balance tier. Called on each heartbeat."""
+        for mn, mx, base, heat, conv_max in RISK_TIERS:
+            if mn <= balance < mx:
+                if (abs(self.re.cfg.base_risk_pct - base) > 0.01 or
+                        abs(self.re.cfg.portfolio_heat_pct - heat) > 0.01):
+                    self.re.cfg.base_risk_pct = base
+                    self.re.cfg.portfolio_heat_pct = heat
+                    self.re.cfg.conviction_max = conv_max
+                    self.executor.max_risk_pct = heat
+                    self.rlog.write(f"[TIER] balance ${balance:.0f} → "
+                                    f"base {base}% heat {heat}% conv_max {conv_max}x")
+                return
 
     # ----------------------------------------------------------------- run #
     def run(self):
@@ -866,13 +1028,13 @@ def main(argv=None):
         acc = t.executor.account()
         print(f"account {acc.login} ({'demo' if acc.is_demo else 'REAL'}) "
               f"${acc.equity:.2f} · {len(t.symbols)} symbols")
-        for sym, ctx in t.symbols.items():
-            df = t._bars(sym, ctx.tf)
+        for sym_tf, ctx in t.symbols.items():
+            df = t._bars(ctx.symbol, ctx.tf)
             if df is None or len(df) < 2:
-                print(f"  {sym:11} no bars"); continue
-            sig, reject = ctx.engine.evaluate_latest(df, spread_usd=t._spread(sym))
+                print(f"  {ctx.symbol:11} {ctx.tf} no bars"); continue
+            sig, reject = ctx.engine.evaluate_latest(df, spread_usd=t._spread(ctx.symbol))
             if sig is None:
-                print(f"  {sym:11} {ctx.tf} {len(df)} bars -> {reject}")
+                print(f"  {ctx.symbol:11} {ctx.tf} {len(df)} bars -> {reject}")
             else:
                 ok, why = regime_gate.allowed(sig.setup, sig.regime, sig.direction.value == "BUY")
                 if t.regime_gate_on and not ok:
@@ -885,10 +1047,10 @@ def main(argv=None):
                         cv = MetaModel.conviction_from_pwin(pw, t.re.cfg.conviction_min, t.re.cfg.conviction_max)
                         verdict = f"WOULD TAKE P(win) {pw:.2f} -> conv {cv:.1f}x"
                 else:
-                    cv = edge_table.conviction(sig.setup, sig.regime, default=t._edge_default)
+                    cv = edge_table.conviction(sig.setup, sig.regime, symbol_key=ctx.key, default=t._edge_default)
                     verdict = (f"WOULD TAKE conv {max(t.re.cfg.conviction_min, min(t.re.cfg.conviction_max, cv)):g}x"
                                if cv > 0 else "EDGE-SKIP")
-                print(f"  {sym:11} {ctx.tf} {sig.direction.value} {sig.setup} {sig.regime} -> {verdict}")
+                print(f"  {ctx.symbol:11} {ctx.tf} {sig.direction.value} {sig.setup} {sig.regime} -> {verdict}")
         return
     t.run()
 

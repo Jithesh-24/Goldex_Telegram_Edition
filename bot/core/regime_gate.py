@@ -29,10 +29,10 @@ SETUP_STYLE = {
     "bos_continuation": "trend", "trend_pullback": "trend",
     "rsi_pullback_trend": "trend", "vwap_continuation": "trend",
     "vwap_volume_continuation": "trend", "ema20_reclaim_scalp": "trend",
-    "mss_momentum": "trend", "fair_value_gap": "trend",
+    "mss_momentum": "any", "fair_value_gap": "any",
     "tick_volume_confirmation": "trend", "tick_volume_expansion": "trend",
-    "imbalance_repricing": "trend", "order_block_retest": "trend",
-    "deep_pullback_recovery": "trend",
+    "imbalance_repricing": "any", "order_block_retest": "any",
+    "deep_pullback_recovery": "any",
     # breakout / expansion
     "asian_range_breakout": "breakout", "orb_london": "breakout",
     "orb_newyork": "breakout", "volatility_breakout": "breakout",

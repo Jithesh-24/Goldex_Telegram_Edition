@@ -130,13 +130,10 @@ class MultiEngine:
         self.last_session = ""
         self.last_atr_pct = 0.0
         self.last_norm_slope = 0.0
+        self.last_confluence_boost = 1.0
 
-    def _structure_stops(self, feat, i, entry, is_long):
-        """Tight SL/TP anchored to the RECENT micro structure (the extreme of the
-        last `micro_lookback` bars) + a small ATR buffer, clamped to
-        [min_sl_atr, max_sl_atr] × ATR, with an optional hard pip cap, and TP at a
-        fixed reward:risk. Tighter stops => the risk-% lot sizes up (compounds)
-        instead of being stuck at the broker minimum."""
+    def _structure_stops(self, feat, i, entry, is_long, setup_name=""):
+        """Setup-specific SL placement — each setup has a structurally correct anchor."""
         c = self.stops
         pip = self.pip_size or float(c.get("pip_size", 0.10))
         dg = self.digits
@@ -145,24 +142,84 @@ class MultiEngine:
         except Exception:
             atr = 0.0
         if not (atr > 0):
-            return entry - max(atr, pip), entry + max(atr, pip)  # geometry guard rejects
-        buf = c.get("sl_buffer_atr", 0.15) * atr
-        lo = c.get("min_sl_atr", 0.40) * atr
-        hi = c.get("max_sl_atr", 0.90) * atr
-        rr = c.get("reward_risk", 2.0)
-        look = max(2, int(c.get("micro_lookback", 6)))
-        a = max(0, i - look + 1)
-        if is_long:
-            micro = float(feat["low"].values[a:i + 1].min())
-            dist = (entry - micro) + buf
+            return entry - pip, entry + pip
+
+        buf = c.get("sl_buffer_atr", 0.12) * atr
+        rr  = c.get("reward_risk", 2.0)
+        lo  = c.get("min_sl_atr", 0.35) * atr
+        hi  = c.get("max_sl_atr", 2.00) * atr
+
+        # --- Setup-specific SL anchor ---
+        if setup_name in ("asian_range_breakout", "orb_london", "orb_newyork"):
+            # SL = opposite side of the range that was broken
+            try:
+                if is_long:
+                    dist = (entry - float(feat["asia_low"].iat[i])) + buf
+                else:
+                    dist = (float(feat["asia_high"].iat[i]) - entry) + buf
+            except Exception:
+                dist = 1.2 * atr
+
+        elif setup_name in ("fair_value_gap", "order_block_retest", "imbalance_repricing"):
+            # SL = beyond the FVG/OB edge (the gap defines the level)
+            try:
+                if is_long:
+                    fvg_b = feat.get("fvg_bottom")
+                    dist = (entry - float(fvg_b.iat[i])) + buf if fvg_b is not None else 1.0 * atr
+                else:
+                    fvg_t = feat.get("fvg_top")
+                    dist = (float(fvg_t.iat[i]) - entry) + buf if fvg_t is not None else 1.0 * atr
+            except Exception:
+                dist = 1.0 * atr
+
+        elif setup_name in ("bos_continuation", "mss_momentum", "trend_pullback",
+                            "tick_volume_expansion", "vwap_volume_continuation"):
+            # SL = last confirmed swing before the break
+            look = max(3, int(c.get("micro_lookback", 5)))
+            a = max(0, i - look + 1)
+            if is_long:
+                micro = float(feat["low"].values[a:i+1].min())
+                dist = (entry - micro) + buf
+            else:
+                micro = float(feat["high"].values[a:i+1].max())
+                dist = (micro - entry) + buf
+
+        elif setup_name in ("vwap_reversion", "vwap_rejection_scalp", "ema20_reclaim_scalp"):
+            # SL = 1.2 ATR from entry (volatility-based for mean reversion)
+            dist = 1.2 * atr
+
+        elif setup_name in ("range_reversal", "momentum_exhaustion_fade", "ny_reversal"):
+            # SL = 3-bar high/low (the reversal point)
+            look = max(3, int(c.get("micro_lookback", 5)))
+            a = max(0, i - look + 1)
+            if is_long:
+                micro = float(feat["low"].values[a:i+1].min())
+                dist = (entry - micro) + buf
+            else:
+                micro = float(feat["high"].values[a:i+1].max())
+                dist = (micro - entry) + buf
+
+        elif setup_name in ("round_number_reversal",):
+            # SL = 10 pips beyond the round number (clean round numbers need stop buffer)
+            dist = 10 * pip + buf
+
         else:
-            micro = float(feat["high"].values[a:i + 1].max())
-            dist = (micro - entry) + buf
-        dist = max(lo, min(hi, dist))                 # ATR clamp
-        cap = float(c.get("max_sl_pips", 0) or 0)     # optional hard cap (pips)
+            # Default: 5-bar micro swing
+            look = max(3, int(c.get("micro_lookback", 5)))
+            a = max(0, i - look + 1)
+            if is_long:
+                micro = float(feat["low"].values[a:i+1].min())
+                dist = (entry - micro) + buf
+            else:
+                micro = float(feat["high"].values[a:i+1].max())
+                dist = (micro - entry) + buf
+
+        dist = max(lo, min(hi, dist))
+        cap = float(c.get("max_sl_pips", 0) or 0)
         if cap > 0:
             dist = min(dist, cap * pip)
-        dist = max(dist, pip)                         # never zero
+        dist = max(dist, pip)
+
         if is_long:
             return round(entry - dist, dg), round(entry + rr * dist, dg)
         return round(entry + dist, dg), round(entry - rr * dist, dg)
@@ -204,11 +261,39 @@ class MultiEngine:
         if not candidates:
             return None, "no_setup_triggered"
 
-        # choose: highest tier, then highest confidence
-        best = None
+        # Step 1: Find the dominant direction
+        dir_votes = {"LONG": [], "SHORT": []}
         for name, sg in candidates:
-            is_long = sg.direction == FDir.LONG
-            conf = _confidence(name, regime, is_long)
+            d = "LONG" if sg.direction == FDir.LONG else "SHORT"
+            is_long_c = (d == "LONG")
+            conf = _confidence(name, regime, is_long_c)
+            dir_votes[d].append((name, sg, conf))
+
+        dominant = "LONG" if len(dir_votes["LONG"]) >= len(dir_votes["SHORT"]) else "SHORT"
+        aligned = dir_votes[dominant]
+
+        # Step 2: Compute confluence boost
+        n = len(aligned)
+        setup_names = [x[0] for x in aligned]
+        has_structure = any(s in ("bos_continuation","mss_momentum","asian_range_breakout",
+                                  "orb_london","swing_failure","tick_volume_expansion") for s in setup_names)
+        has_value     = any(s in ("fair_value_gap","vwap_volume_continuation","ema20_reclaim_scalp") for s in setup_names)
+
+        if n >= 3 and has_structure and has_value:
+            self.last_confluence_boost = 1.6   # Institutional + structural + volume = best
+        elif n >= 3:
+            self.last_confluence_boost = 1.4
+        elif n == 2 and (has_structure or has_value):
+            self.last_confluence_boost = 1.3
+        elif n == 2:
+            self.last_confluence_boost = 1.2
+        else:
+            self.last_confluence_boost = 1.0   # Single setup = no boost
+
+        # Step 3: Pick the best from the aligned group
+        best = None
+        for name, sg, conf in aligned:
+            is_long = (dominant == "LONG")
             key = (_meta(name)["tier"], -conf)
             if best is None or key < best[0]:
                 best = (key, name, sg, conf, is_long)
@@ -219,7 +304,7 @@ class MultiEngine:
 
         entry, sl, tp = float(sg.entry), float(sg.sl), float(sg.tp)
         if self.stops.get("mode", "structure_atr") == "structure_atr":
-            sl, tp = self._structure_stops(feat, decision_i, entry, is_long)
+            sl, tp = self._structure_stops(feat, decision_i, entry, is_long, setup_name=setup)
         sl_dist = abs(entry - sl)
 
         # Geometry sanity — never push a malformed signal. For a BUY the stop

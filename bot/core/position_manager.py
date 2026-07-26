@@ -41,6 +41,9 @@ class ManagedPosition:
     mfe_r: float = 0.0        # max favourable excursion, in R
     mae_r: float = 0.0        # max adverse excursion, in R (positive number)
     lock_armed: bool = False  # broker SL has been pushed to breakeven (outage-proof)
+    volume: float = 0.0
+    partial1_done: bool = False
+    tf: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -111,47 +114,88 @@ class PositionManager:
     def __init__(self, executor, *, arm_r: float = 1.0, trail_r: float = 0.75,
                  be_buffer_frac: float = 0.05, reversal_exit_on: bool = True,
                  gb_arm_r: float = 0.6, gb_frac: float = 0.40,
+                 be_lock_r: float = 0.45,
+                 cluster_configs: Optional[dict] = None,
                  log=lambda m: None):
         self.ex = executor
         self.arm_r = float(arm_r)
         self.trail_r = float(trail_r)
         self.be_buffer_frac = float(be_buffer_frac)   # buffer as frac of risk
         self.reversal_exit_on = bool(reversal_exit_on)
-        # give-back exit: once a trade peaks >= gb_arm_r, cut it if it retraces
-        # gb_frac of that peak — secures sub-1R winners (backtested: +expectancy,
-        # win 50->61%, give-back-to-loss 22%->5%). 0 disables.
         self.gb_arm_r = float(gb_arm_r)
         self.gb_frac = float(gb_frac)
+        # be_lock_r: push the BROKER stop to breakeven this early (in R), DECOUPLED
+        # from the trail (arm_r). Live audit (48 trades): 27% of losers went green
+        # (>=0.4R) then round-tripped to a full -1R because protection only armed at
+        # 0.8R. Locking BE at ~0.45R turned expectancy -0.12R -> ~breakeven without
+        # choking runners (the trail still only engages later at arm_r).
+        self.be_lock_r = float(be_lock_r)
+        self.cluster_configs = cluster_configs or {}
         self.log = log
+
+    def _cfg_for(self, pos: ManagedPosition) -> dict:
+        """Return exit config for this position's cluster."""
+        return self.cluster_configs.get(pos.cluster, {})
 
     def manage(self, pos: ManagedPosition, *, price: float,
                regime: str = "", digits: int = 5) -> str:
         """Advance one position by one tick. Returns an action tag for logging:
         '', 'BE', 'TRAIL', or 'EXIT:<reason>'. Caller persists `pos` after."""
+        cfg = self._cfg_for(pos)
+        gb_arm = cfg.get("give_back_arm_r", self.gb_arm_r)
+        gb_frac = cfg.get("give_back_frac", self.gb_frac)
+        arm_r   = cfg.get("arm_r", self.arm_r)
+        trail_r = cfg.get("trail_r", self.trail_r)
+        be_lock_r = cfg.get("be_lock_r", self.be_lock_r)
+
         f = update_excursion(pos, price)
 
-        # give-back exit (primary profit-securer): peaked >= gb_arm_r and has now
+        # --- Partial close (NEW) ---
+        partial1_r = cfg.get("partial1_r", 0.0)
+        partial1_pct = cfg.get("partial1_pct", 0.0)
+        if partial1_r > 0 and partial1_pct > 0 and pos.mfe_r >= partial1_r:
+            if not getattr(pos, "partial1_done", False):
+                min_vol = 0.01
+                vol = getattr(pos, "volume", 0.0) or min_vol
+                close_vol = round(vol * partial1_pct, 2)
+                close_vol = max(close_vol, min_vol)
+                if self.ex.partial_close(pos.ticket, close_vol):
+                    pos.partial1_done = True
+                    # Move SL to 1R to lock profit on remainder
+                    be = pos.entry + pos.risk if is_buy(pos) else pos.entry - pos.risk
+                    self.ex.modify_sl(pos.ticket, round(be, digits))
+                    pos.cur_sl = round(be, digits)
+                    # reduce our managed volume
+                    pos.volume = round(vol - close_vol, 2)
+                    self.log(f"[PARTIAL1] #{pos.ticket} {pos.symbol} "
+                             f"closed {close_vol:.2f}lot at {pos.mfe_r:.2f}R, SL->1R")
+
+        # give-back exit (primary profit-securer): peaked >= gb_arm and has now
         # retraced gb_frac of that peak -> bank the rest before it round-trips.
-        if (self.gb_arm_r > 0 and pos.mfe_r >= self.gb_arm_r
-                and f <= pos.mfe_r * (1.0 - self.gb_frac)):
+        # Disable give-back exit if a partial profit-take has already been completed,
+        # allowing the trailing stop to manage the remaining runner for maximum upside.
+        if (not getattr(pos, "partial1_done", False) and gb_arm > 0 and pos.mfe_r >= gb_arm
+                and f <= pos.mfe_r * (1.0 - gb_frac)):
             if self.ex.close(pos.ticket):
                 self.log(f"[EXIT] #{pos.ticket} {pos.symbol} {pos.direction} — give-back "
                          f"(peak {pos.mfe_r:.2f}R -> {f:.2f}R, banked)")
                 return f"EXIT:giveback({pos.mfe_r:.2f}R)"
 
-        # broker-side BE lock (OUTAGE INSURANCE): once peaked >= gb_arm_r, push the
-        # REAL stop to breakeven so a disconnect/crash can't turn a winner into a
-        # loser (backtest: 0 expectancy cost when live — give-back dominates). This
-        # is what would have saved the US100 round-trip during the 44-min outage.
+        # broker-side BE lock (ROUND-TRIP + OUTAGE INSURANCE): once peaked
+        # >= be_lock_r (EARLY, ~0.45R), push the REAL stop to breakeven+buffer so a
+        # green trade can't decay into a full -1R loss (the #1 expectancy leak in the
+        # live audit) and a disconnect/crash can't turn a winner into a loser. This
+        # is DECOUPLED from the trail: we do NOT set be_armed here, so the ride
+        # (desired_sl) still only engages at the later arm_r — runners keep room.
         buf = self.be_buffer_frac * pos.risk
-        if (self.gb_arm_r > 0 and not pos.lock_armed and pos.mfe_r >= self.gb_arm_r):
+        if (be_lock_r > 0 and not pos.lock_armed and pos.mfe_r >= be_lock_r):
             be = round(pos.entry + buf if is_buy(pos) else pos.entry - buf, digits)
             improves = (be > pos.cur_sl) if is_buy(pos) else (be < pos.cur_sl)
             if improves and self.ex.modify_sl(pos.ticket, be):
                 pos.cur_sl = be
                 pos.lock_armed = True
                 self.log(f"[LOCK] #{pos.ticket} {pos.symbol} broker SL -> breakeven "
-                         f"(peak {pos.mfe_r:.2f}R, outage-proof)")
+                         f"(peak {pos.mfe_r:.2f}R @ {be_lock_r:.2f}R lock, round-trip-proof)")
 
         if self.reversal_exit_on:
             cut, why = reversal_exit(pos, regime)
@@ -160,7 +204,7 @@ class PositionManager:
                          f"(MFE {pos.mfe_r:.2f}R)")
                 return f"EXIT:{why}"
 
-        new_sl = desired_sl(pos, price, arm_r=self.arm_r, trail_r=self.trail_r,
+        new_sl = desired_sl(pos, price, arm_r=arm_r, trail_r=trail_r,
                             be_buffer=buf)
         if new_sl is None:
             return ""
@@ -170,7 +214,7 @@ class PositionManager:
             pos.cur_sl = new_sl
             if not was_armed:
                 pos.be_armed = True
-                self.log(f"[BE] #{pos.ticket} {pos.symbol} SL->{new_sl} (breakeven, +{self.arm_r:.1f}R)")
+                self.log(f"[BE] #{pos.ticket} {pos.symbol} SL->{new_sl} (breakeven, +{arm_r:.1f}R)")
                 return "BE"
             self.log(f"[TRAIL] #{pos.ticket} {pos.symbol} SL->{new_sl} "
                      f"(MFE {pos.mfe_r:.2f}R)")

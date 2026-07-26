@@ -233,10 +233,16 @@ class Executor:
             return PlaceResult(False, "could not compute a valid lot", symbol=symbol)
 
         risk_pct_actual = 100.0 * risk_usd / balance if balance else 999.0
-        if risk_pct_actual > self.max_risk_pct:
-            # min lot already over the hard cap — refuse rather than over-risk
+        # Strict affordability gate (no over-cap allowance): a min-lot trade whose
+        # dollar risk exceeds the per-trade budget is REFUSED. This builds the
+        # auto-unlock ladder — at $82 only tight-stop gold (M15) fits the cap; the
+        # bigger-stop M30/H1 edges stay benched until the account grows enough to
+        # afford them, then switch on by themselves. No leverage = no exception.
+        max_risk_usd_hard = balance * (self.max_risk_pct / 100.0)
+        if risk_usd > max_risk_usd_hard:
             return PlaceResult(False,
-                f"min-lot risk {risk_pct_actual:.1f}% > cap {self.max_risk_pct:.0f}%",
+                f"min-lot risk ${risk_usd:.2f} > cap ${max_risk_usd_hard:.2f} "
+                f"({risk_pct_actual:.1f}% > {self.max_risk_pct:.0f}%) — waits for funding",
                 symbol=symbol, direction=direction, lot=lot,
                 risk_usd=risk_usd, risk_pct=risk_pct_actual)
 
@@ -296,6 +302,35 @@ class Executor:
             "comment": "goldex-close",
             "type_time": mt5.ORDER_TIME_GTC,
             "type_filling": self._filling(mt5.symbol_info(p.symbol)),
+        }
+        out = mt5.order_send(request)
+        return out is not None and out.retcode == mt5.TRADE_RETCODE_DONE
+
+    def partial_close(self, ticket: int, volume: float) -> bool:
+        """Close a fraction of a position at market price."""
+        pos = self._own(mt5.positions_get(ticket=ticket))
+        if not pos:
+            return False
+        if self.dry_run:
+            return True
+        p = pos[0]
+        tick = mt5.symbol_info_tick(p.symbol)
+        if tick is None:
+            return False
+        is_buy = p.type == mt5.POSITION_TYPE_BUY
+        info = mt5.symbol_info(p.symbol)
+        request = {
+            "action": mt5.TRADE_ACTION_DEAL,
+            "symbol": p.symbol,
+            "volume": round(float(volume), 2),
+            "type": mt5.ORDER_TYPE_SELL if is_buy else mt5.ORDER_TYPE_BUY,
+            "position": ticket,
+            "price": float(tick.bid if is_buy else tick.ask),
+            "deviation": self.deviation,
+            "magic": self.magic,
+            "comment": "goldex-partial",
+            "type_time": mt5.ORDER_TIME_GTC,
+            "type_filling": self._filling(info) if info else mt5.ORDER_FILLING_IOC,
         }
         out = mt5.order_send(request)
         return out is not None and out.retcode == mt5.TRADE_RETCODE_DONE

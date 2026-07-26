@@ -1,6 +1,6 @@
 @echo off
 REM ===========================================================================
-REM  GOLDEX  -  multi-symbol M30 AUTO-TRADER   ::   double-click to run
+REM  GOLDEX  -  multi-symbol multi-timeframe AUTO-TRADER   ::   double-click to run
 REM ===========================================================================
 REM  Launch = it starts trading.  Close this window = it stops.
 REM  NO Telegram, no token, no remote control - fully autonomous.
@@ -12,12 +12,12 @@ REM    2) Enable "Algo Trading" in MT5 (toolbar button must be green).
 REM    3) Make sure the traded symbols are visible in Market Watch.
 REM ===========================================================================
 setlocal
-title GOLDEX - auto-trader (M30)
+title GOLDEX - auto-trader (Multi-TF)
 cd /d "%~dp0"
 
 echo(
 echo  ============================================================
-echo    GOLDEX  -  multi-symbol M30 AUTO-TRADER
+echo    GOLDEX  -  multi-symbol multi-timeframe AUTO-TRADER
 echo  ============================================================
 echo(
 echo   CHECKLIST:

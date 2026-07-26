@@ -40,6 +40,10 @@ def cluster_of(logical_key: str) -> str:
     """Cluster id for a roster key. Unknown keys get their own singleton cluster
     (so a new instrument is never silently lumped with an unrelated one)."""
     k = str(logical_key).strip().lower()
+    for suffix in ["_m5", "_m15", "_m30", "_h1", "_h4"]:
+        if k.endswith(suffix):
+            k = k[:-len(suffix)]
+            break
     return CLUSTER_OF.get(k, f"misc:{k}")
 
 
